@@ -71,6 +71,10 @@ def train_detector(
     batch: int = 8,
     patience: int = 8,
     device: str = "0",
+    optimizer: str = "auto",
+    amp: bool = True,
+    deterministic: bool = True,
+    close_mosaic: int = 3,
 ) -> dict[str, Any]:
     from ultralytics import YOLO
 
@@ -94,11 +98,11 @@ def train_detector(
         "patience": patience,
         "device": device,
         "seed": seed,
-        "deterministic": True,
-        "amp": True,
-        "optimizer": "auto",
+        "deterministic": deterministic,
+        "amp": amp,
+        "optimizer": optimizer,
         "standard_online_augmentation": True,
-        "close_mosaic": 3,
+        "close_mosaic": close_mosaic,
     }
     model.train(
         data=str(data_yaml),
@@ -108,10 +112,10 @@ def train_detector(
         patience=patience,
         device=device,
         seed=seed,
-        deterministic=True,
-        amp=True,
-        optimizer="auto",
-        close_mosaic=3,
+        deterministic=deterministic,
+        amp=amp,
+        optimizer=optimizer,
+        close_mosaic=close_mosaic,
         project=str(project),
         name=run_id,
         exist_ok=False,
@@ -123,6 +127,10 @@ def train_detector(
     best = save_dir / "weights/best.pt"
     if not best.is_file():
         raise RuntimeError(f"Training did not produce {best}")
+    config["resolved_ultralytics_args"] = {
+        key: value if isinstance(value, (str, int, float, bool, type(None), list, dict)) else str(value)
+        for key, value in vars(model.trainer.args).items()
+    }
     candidate_dir = root / "outputs/models/candidates"
     candidate_dir.mkdir(parents=True, exist_ok=True)
     copied = candidate_dir / f"{run_id}.pt"
@@ -226,6 +234,7 @@ def evaluate_detector(
     device: str = "0",
     samples: int = 500,
     warmup: int = 50,
+    size_samples: int = 1000,
 ) -> dict[str, Any]:
     import cv2
     import torch
@@ -283,7 +292,7 @@ def evaluate_detector(
         "meets_parameter_limit": parameters <= 10_100_000,
         "meets_weight_limit": weights.stat().st_size <= 25 * 1024 * 1024,
     }
-    row["size_binned_recall"] = _size_binned_recall(model, image_paths, imgsz, device)
+    row["size_binned_recall"] = _size_binned_recall(model, image_paths, imgsz, device, limit=size_samples)
     write_json(output, row)
     return row
 

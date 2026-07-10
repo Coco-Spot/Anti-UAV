@@ -5,9 +5,11 @@ import argparse
 import json
 from pathlib import Path
 
+from .config import load_config, validate_experiment
 from .detection import CANDIDATES, evaluate_detector, export_detector, train_detector
 from .manifest import build_manifest, inventory_original_datasets
 from .reporting import aggregate_benchmarks
+from .search import run_tracking_grid
 from .tracking import MOT_ALGORITHMS, evaluate_tracking
 from .verification import verify_delivery
 
@@ -25,22 +27,44 @@ def data_inventory(args) -> int:
 
 
 def data_build(args) -> int:
-    return _print(build_manifest(args.root, args.output, seed=args.seed, workers=args.workers))
+    config = load_config(args.config)
+    external = config.get("sources", {}).get("external_uav", {})
+    seed = args.seed if args.seed is not None else int(external.get("split_seed", 42))
+    train_ratio = float(external.get("train_ratio", 0.8))
+    return _print(
+        build_manifest(
+            args.root,
+            args.output,
+            seed=seed,
+            external_train_ratio=train_ratio,
+            workers=args.workers,
+        )
+    )
 
 
 def train_command(args) -> int:
+    config = validate_experiment(load_config(args.config))
+
+    def value(name):
+        override = getattr(args, name)
+        return override if override is not None else config[name]
+
     return _print(
         train_detector(
             args.root,
             candidate=args.candidate,
             data_yaml=args.data,
             dataset_manifest=args.manifest,
-            seed=args.seed,
-            epochs=args.epochs,
-            imgsz=args.imgsz,
-            batch=args.batch,
-            patience=args.patience,
-            device=args.device,
+            seed=int(value("seed")),
+            epochs=int(value("epochs")),
+            imgsz=int(value("imgsz")),
+            batch=int(value("batch")),
+            patience=int(value("patience")),
+            device=str(value("device")),
+            optimizer=str(config.get("optimizer", "auto")),
+            amp=bool(config.get("amp", True)),
+            deterministic=bool(config.get("deterministic", True)),
+            close_mosaic=int(config.get("close_mosaic", 3)),
         )
     )
 
@@ -58,6 +82,7 @@ def detection_eval_command(args) -> int:
             device=args.device,
             samples=args.samples,
             warmup=args.warmup,
+            size_samples=args.size_samples,
         )
     )
 
@@ -83,6 +108,20 @@ def tracking_eval_command(args) -> int:
             max_center_shift_ratio=args.max_center_shift_ratio,
         )
     )
+
+
+def tracking_grid_command(args) -> int:
+    result = run_tracking_grid(
+        args.root,
+        weights=args.weights,
+        manifest=args.manifest,
+        config_path=args.config,
+        output_dir=args.output_dir,
+        max_frames=args.max_frames,
+        imgsz=args.imgsz,
+        device=args.device,
+    )
+    return _print({"weights": result["weights"], "best_by_algorithm": result["best_by_algorithm"]})
 
 
 def export_command(args) -> int:
@@ -120,7 +159,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = data_sub.add_parser("build-manifest")
     p.add_argument("--root", type=Path, default=ROOT)
     p.add_argument("--output", type=Path, default=ROOT / "outputs/dataset")
-    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--config", type=Path, default=ROOT / "config/datasets/original_two.yaml")
+    p.add_argument("--seed", type=int, default=None, help="Override external UAV split seed from config")
     p.add_argument("--workers", type=int, default=8)
     p.set_defaults(func=data_build)
 
@@ -128,15 +168,16 @@ def build_parser() -> argparse.ArgumentParser:
     train_sub = train.add_subparsers(dest="train_command", required=True)
     p = train_sub.add_parser("detector")
     p.add_argument("--root", type=Path, default=ROOT)
+    p.add_argument("--config", type=Path, default=ROOT / "config/experiments/lightweight_detection.yaml")
     p.add_argument("--candidate", choices=sorted(CANDIDATES), required=True)
     p.add_argument("--data", type=Path, default=ROOT / "outputs/dataset/original_two_datasets.yaml")
     p.add_argument("--manifest", type=Path, default=ROOT / "outputs/dataset/data_manifest.jsonl")
-    p.add_argument("--seed", type=int, default=42)
-    p.add_argument("--epochs", type=int, default=10)
-    p.add_argument("--imgsz", type=int, default=640)
-    p.add_argument("--batch", type=int, default=8)
-    p.add_argument("--patience", type=int, default=8)
-    p.add_argument("--device", default="0")
+    p.add_argument("--seed", type=int, default=None)
+    p.add_argument("--epochs", type=int, default=None)
+    p.add_argument("--imgsz", type=int, default=None)
+    p.add_argument("--batch", type=int, default=None)
+    p.add_argument("--patience", type=int, default=None)
+    p.add_argument("--device", default=None)
     p.set_defaults(func=train_command)
 
     evaluate = sub.add_parser("eval")
@@ -147,6 +188,16 @@ def build_parser() -> argparse.ArgumentParser:
     p = eval_sub.add_parser("tracking")
     _add_tracking_args(p)
     p.set_defaults(func=tracking_eval_command)
+    p = eval_sub.add_parser("tracking-grid")
+    p.add_argument("--root", type=Path, default=ROOT)
+    p.add_argument("--weights", type=Path, required=True)
+    p.add_argument("--manifest", type=Path, default=ROOT / "outputs/dataset/data_manifest.jsonl")
+    p.add_argument("--config", type=Path, default=ROOT / "config/experiments/lightweight_tracking.yaml")
+    p.add_argument("--output-dir", type=Path, required=True)
+    p.add_argument("--max-frames", type=int, default=0)
+    p.add_argument("--imgsz", type=int, default=640)
+    p.add_argument("--device", default="0")
+    p.set_defaults(func=tracking_grid_command)
 
     p = sub.add_parser("benchmark")
     _add_detection_eval_args(p)
@@ -187,6 +238,7 @@ def _add_detection_eval_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--device", default="0")
     parser.add_argument("--samples", type=int, default=500)
     parser.add_argument("--warmup", type=int, default=50)
+    parser.add_argument("--size-samples", type=int, default=1000)
 
 
 def _add_tracking_args(parser: argparse.ArgumentParser) -> None:

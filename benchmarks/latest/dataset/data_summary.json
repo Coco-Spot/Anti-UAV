@@ -31,6 +31,6 @@
     "data/combined_yolo26",
     "data/external_sources"
   ],
-  "manifest": "/home/jiabao/develop/UAV/outputs/dataset/data_manifest.jsonl",
-  "data_yaml": "/home/jiabao/develop/UAV/outputs/dataset/original_two_datasets.yaml"
+  "manifest": "outputs/dataset/data_manifest.jsonl",
+  "data_yaml": "outputs/dataset/original_two_datasets.yaml"
 }

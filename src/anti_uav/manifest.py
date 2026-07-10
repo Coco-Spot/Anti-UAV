@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -49,6 +50,69 @@ def _seeded_split(content_hash: str, seed: int, train_ratio: float) -> str:
     return "train" if value < train_ratio else "val"
 
 
+def _convert_dut_xml(xml_path: Path, label_path: Path) -> None:
+    root = ET.parse(xml_path).getroot()
+    size = root.find("size")
+    if size is None:
+        raise ValueError(f"Missing image size in {xml_path}")
+    width = float(size.findtext("width", "0"))
+    height = float(size.findtext("height", "0"))
+    if width <= 0 or height <= 0:
+        raise ValueError(f"Invalid image size in {xml_path}: {width}x{height}")
+    rows = []
+    for obj in root.findall("object"):
+        box = obj.find("bndbox")
+        if box is None:
+            continue
+        raw_xmin = min(width, max(0.0, float(box.findtext("xmin", "0"))))
+        raw_xmax = min(width, max(0.0, float(box.findtext("xmax", "0"))))
+        raw_ymin = min(height, max(0.0, float(box.findtext("ymin", "0"))))
+        raw_ymax = min(height, max(0.0, float(box.findtext("ymax", "0"))))
+        xmin, xmax = sorted((raw_xmin, raw_xmax))
+        ymin, ymax = sorted((raw_ymin, raw_ymax))
+        box_width, box_height = xmax - xmin, ymax - ymin
+        if box_width <= 1 or box_height <= 1:
+            continue
+        rows.append(
+            f"0 {(xmin + xmax) / 2 / width:.6f} {(ymin + ymax) / 2 / height:.6f} "
+            f"{box_width / width:.6f} {box_height / height:.6f}"
+        )
+    label_path.parent.mkdir(parents=True, exist_ok=True)
+    label_path.write_text("\n".join(rows) + ("\n" if rows else ""), encoding="utf-8")
+
+
+def _validate_yolo_label(path: Path) -> None:
+    for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        values = line.split()
+        if len(values) != 5:
+            raise ValueError(f"Invalid YOLO label at {path}:{line_number}")
+        class_id = int(values[0])
+        coordinates = [float(value) for value in values[1:]]
+        if class_id != 0 or any(value < 0 or value > 1 for value in coordinates) or coordinates[2] <= 0 or coordinates[3] <= 0:
+            raise ValueError(f"Out-of-bounds YOLO label at {path}:{line_number}")
+
+
+def _prepare_dut_detection(dut: Path) -> None:
+    """Create only the allowed XML-to-YOLO labels and image-directory symlinks."""
+    for split in ("train", "val"):
+        image_dir = dut / split / "img"
+        xml_dir = dut / split / "xml"
+        if not image_dir.is_dir() or not xml_dir.is_dir():
+            raise FileNotFoundError(f"Missing DUT original {split} img/xml directories")
+        image_link = dut / split / "images"
+        if not image_link.exists() and not image_link.is_symlink():
+            image_link.symlink_to("img", target_is_directory=True)
+        if image_link.resolve() != image_dir.resolve():
+            raise ValueError(f"Unexpected DUT image link target: {image_link}")
+        for image in _images(image_dir):
+            xml_path = xml_dir / f"{image.stem}.xml"
+            if not xml_path.is_file():
+                raise FileNotFoundError(f"Missing DUT XML annotation: {xml_path}")
+            label_path = dut / split / "labels" / f"{image.stem}.txt"
+            _convert_dut_xml(xml_path, label_path)
+            _validate_yolo_label(label_path)
+
+
 def inventory_original_datasets(root: Path) -> dict:
     dut = root / "data/dut/detection"
     external = root / "data/external/drone_dataset_uav"
@@ -81,10 +145,20 @@ def build_manifest(
     external = root / "data/external/drone_dataset_uav"
     tracking_images = root / "data/dut/tracking/Anti-UAV-Tracking-V0"
     tracking_gt = root / "data/dut/tracking/Anti-UAV-Tracking-V0GT"
-    required = [dut / "train/img", dut / "val/img", external / "images/all", external / "labels/all", tracking_images]
+    required = [
+        dut / "train/img",
+        dut / "train/xml",
+        dut / "val/img",
+        dut / "val/xml",
+        external / "images/all",
+        external / "labels/all",
+        tracking_images,
+        tracking_gt,
+    ]
     missing = [p.as_posix() for p in required if not p.exists()]
     if missing:
         raise FileNotFoundError(f"Missing original dataset paths: {missing}")
+    _prepare_dut_detection(dut)
 
     dut_items: list[tuple[str, Path, Path, Path]] = []
     for split in ("train", "val"):
@@ -98,6 +172,7 @@ def build_manifest(
     for image in _images(external / "images/all"):
         label = external / "labels/all" / f"{image.stem}.txt"
         if label.is_file():
+            _validate_yolo_label(label)
             external_items.append((image, label))
 
     tracking_items: list[tuple[str, int, Path, Path]] = []
@@ -215,8 +290,8 @@ def build_manifest(
         "showcase_sequences": sorted(SHOWCASE_SEQUENCES),
         "tracking_validation_sequences": sorted(TRACKING_VALIDATION),
         "excluded_derived_paths": ["data/tracking_yolo26", "data/combined_yolo26", "data/external_sources"],
-        "manifest": manifest_path.as_posix(),
-        "data_yaml": data_yaml.as_posix(),
+        "manifest": manifest_path.resolve().relative_to(root).as_posix(),
+        "data_yaml": data_yaml.resolve().relative_to(root).as_posix(),
     }
     write_json(output_dir / "data_summary.json", summary)
     return summary
@@ -228,4 +303,3 @@ def load_manifest(path: Path) -> list[ManifestRecord]:
         if line.strip():
             rows.append(ManifestRecord(**json.loads(line)))
     return rows
-
