@@ -1,0 +1,23 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -e ".[dev]"
+      - run: ruff check src tests
+      - run: pytest
+      - name: Enforce repository data policy
+        run: |
+          ! git ls-files | grep -E '^(data|runs|outputs)/'
+          ! git ls-files | grep -E '\.(pptx|pdf)$'
+          test "$(git ls-files '*.pt' | wc -l)" -le 2
+

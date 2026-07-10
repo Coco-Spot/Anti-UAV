@@ -1,0 +1,18 @@
+sources:
+  dut_detection:
+    root: data/dut/detection
+    train_images: train/images
+    train_labels: train/labels
+    val_images: val/images
+    val_labels: val/labels
+  external_uav:
+    root: data/external/drone_dataset_uav
+    images: images/all
+    labels: labels/all
+    split_seed: 42
+    train_ratio: 0.8
+excluded:
+  - data/tracking_yolo26
+  - data/combined_yolo26
+  - data/external_sources
+

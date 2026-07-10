@@ -6,8 +6,10 @@ dependencies:
   - python=3.11
   - pip
   - pip:
-      - ultralytics>=8.3.0
-      - opencv-contrib-python-headless>=4.9.0
-      - gdown>=5.2.0
-      - tqdm>=4.66.0
-      - PyYAML>=6.0.1
+      - ultralytics==8.4.86
+      - opencv-contrib-python-headless>=4.9,<5
+      - numpy>=1.26,<3
+      - matplotlib>=3.8,<4
+      - PyYAML>=6.0,<7
+      - pytest>=8,<9
+      - ruff>=0.9,<1

@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "anti-uav"
+version = "0.2.0"
+description = "Reproducible lightweight anti-UAV detection and tracking benchmarks"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "ultralytics==8.4.86",
+  "opencv-contrib-python-headless>=4.9,<5",
+  "numpy>=1.26,<3",
+  "PyYAML>=6.0,<7",
+  "matplotlib>=3.8,<4",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8,<9", "ruff>=0.9,<1"]
+
+[project.scripts]
+anti-uav = "anti_uav.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
