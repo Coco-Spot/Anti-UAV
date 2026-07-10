@@ -1,0 +1,34 @@
+# Local datasets and generated experiment state
+/data/
+/runs/
+/outputs/
+
+# Python caches and local environments
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.venv/
+
+# Generated models: only explicitly selected deliverables are tracked
+*.pt
+*.pth
+*.onnx
+*.engine
+*.torchscript
+!/models/drone_v3.1.pt
+!/artifacts/models/best_detector.pt
+
+# Generated media: only curated showcase videos are tracked
+*.mp4
+!/media/showcase/*.mp4
+
+# Local meeting deliverables
+/anti_uav_algorithm_review_2026-07-10.pptx
+/anti_uav_algorithm_review_2026-07-10.pdf
+
+# Editor and operating-system files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

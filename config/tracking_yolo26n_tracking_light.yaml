@@ -1,0 +1,33 @@
+# Long-video profile for the YOLO26n tracking-light model.
+img_root: data/dut/tracking/Anti-UAV-Tracking-V0
+gt_root: data/dut/tracking/Anti-UAV-Tracking-V0GT
+output_dir: outputs/final/yolo26n_tracking_light/videos
+
+tracker: kcf
+num_videos: 2
+sequences:
+  - video08
+  - video09
+
+max_frames: 1500
+fps: 25.0
+resize_width: 960
+
+detector_weights: models/drone_v3.pt
+det_conf: 0.28
+det_iou: 0.7
+det_imgsz: 640
+det_device: 0
+det_half: false
+det_max_det: 5
+
+reacquire_interval: 30
+reacquire_min_iou: 0.05
+init_min_conf: 0.45
+lost_min_conf: 0.55
+periodic_min_conf: 0.45
+min_box_area_ratio: 0.000015
+max_box_area_ratio: 0.04
+min_aspect: 0.35
+max_aspect: 6.0
+max_center_shift_ratio: 0.16
