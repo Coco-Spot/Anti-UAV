@@ -132,7 +132,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--data", type=Path, default=ROOT / "outputs/dataset/original_two_datasets.yaml")
     p.add_argument("--manifest", type=Path, default=ROOT / "outputs/dataset/data_manifest.jsonl")
     p.add_argument("--seed", type=int, default=42)
-    p.add_argument("--epochs", type=int, default=40)
+    p.add_argument("--epochs", type=int, default=10)
     p.add_argument("--imgsz", type=int, default=640)
     p.add_argument("--batch", type=int, default=8)
     p.add_argument("--patience", type=int, default=8)

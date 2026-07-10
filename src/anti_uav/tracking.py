@@ -60,12 +60,27 @@ def _tracker(name: str):
     raise RuntimeError("OpenCV KCF tracker is unavailable")
 
 
-def _choose_detection(detections: Iterable[Detection], prior: Box | None = None) -> Detection | None:
+def _choose_detection(
+    detections: Iterable[Detection],
+    prior: Box | None = None,
+    *,
+    frame_shape: tuple[int, ...] | None = None,
+    max_center_shift_ratio: float = 1.0,
+) -> Detection | None:
     candidates = list(detections)
     if not candidates:
         return None
     if prior is None:
         return max(candidates, key=lambda detection: detection.confidence)
+    if frame_shape is not None:
+        diagonal = math.hypot(frame_shape[0], frame_shape[1])
+        candidates = [
+            detection
+            for detection in candidates
+            if diagonal <= 0 or _center_distance(detection.box, prior) / diagonal <= max_center_shift_ratio
+        ]
+        if not candidates:
+            return None
     return max(candidates, key=lambda detection: detection.confidence + 0.75 * box_iou(detection.box, prior))
 
 
@@ -115,7 +130,12 @@ class DetectorFirstKCF:
         self.frame_index += 1
         if self.state in {TrackerState.SEARCHING, TrackerState.LOST} or self.cv_tracker is None:
             detections = detections if detections is not None else self.detector.predict(frame)
-            selected = _choose_detection(detections, self.box)
+            selected = _choose_detection(
+                detections,
+                self.box,
+                frame_shape=frame.shape,
+                max_center_shift_ratio=self.config.max_center_shift_ratio,
+            )
             if selected is None or selected.confidence < self.config.lost_min_conf:
                 self.state = TrackerState.SEARCHING if self.box is None else TrackerState.LOST
                 return TrackResult(self.frame_index, None, self.state, detector_ran=True)
@@ -130,7 +150,12 @@ class DetectorFirstKCF:
             return TrackResult(self.frame_index, self.box, self.state)
 
         detections = detections if detections is not None else self.detector.predict(frame)
-        selected = _choose_detection(detections, self.box if ok else None)
+        selected = _choose_detection(
+            detections,
+            self.box if ok else None,
+            frame_shape=frame.shape,
+            max_center_shift_ratio=self.config.max_center_shift_ratio,
+        )
         if selected is None or selected.confidence < self.config.lost_min_conf:
             if ok:
                 self.state = TrackerState.TRACKING

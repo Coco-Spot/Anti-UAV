@@ -3,20 +3,20 @@ models:
   - yolo26n
   - yolo26s
 imgsz: 640
-epochs: 40
+epochs: 10
 patience: 8
 batch: 8
 device: 0
 seed: 42
-additional_seeds: [43, 44]
+additional_seeds: []
 optimizer: auto
 amp: true
 deterministic: true
 standard_online_augmentation: true
+close_mosaic: 3
 limits:
   parameters: 10100000
   artifact_bytes: 26214400
   detection_fps_batch1: 30
   pipeline_fps: 25
   peak_vram_bytes: 4294967296
-

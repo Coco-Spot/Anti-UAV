@@ -50,6 +50,15 @@ def _model_parameters(model: Any) -> int:
     return sum(parameter.numel() for parameter in model.model.parameters())
 
 
+def _model_flops(model: Any, imgsz: int) -> float:
+    try:
+        from ultralytics.utils.torch_utils import get_flops
+
+        return float(get_flops(model.model, imgsz=imgsz))
+    except Exception:
+        return 0.0
+
+
 def train_detector(
     root: Path,
     *,
@@ -57,7 +66,7 @@ def train_detector(
     data_yaml: Path,
     dataset_manifest: Path,
     seed: int,
-    epochs: int = 40,
+    epochs: int = 10,
     imgsz: int = 640,
     batch: int = 8,
     patience: int = 8,
@@ -89,6 +98,7 @@ def train_detector(
         "amp": True,
         "optimizer": "auto",
         "standard_online_augmentation": True,
+        "close_mosaic": 3,
     }
     model.train(
         data=str(data_yaml),
@@ -101,12 +111,13 @@ def train_detector(
         deterministic=True,
         amp=True,
         optimizer="auto",
+        close_mosaic=3,
         project=str(project),
         name=run_id,
         exist_ok=False,
         workers=4,
         plots=True,
-        verbose=True,
+        verbose=False,
     )
     save_dir = Path(model.trainer.save_dir)
     best = save_dir / "weights/best.pt"
@@ -142,6 +153,65 @@ def _percentile(values: list[float], fraction: float) -> float:
         return 0.0
     ordered = sorted(values)
     return ordered[min(len(ordered) - 1, max(0, int(round((len(ordered) - 1) * fraction))))]
+
+
+def _xyxy_iou(first: tuple[float, float, float, float], second: tuple[float, float, float, float]) -> float:
+    ix1, iy1 = max(first[0], second[0]), max(first[1], second[1])
+    ix2, iy2 = min(first[2], second[2]), min(first[3], second[3])
+    intersection = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    first_area = max(0.0, first[2] - first[0]) * max(0.0, first[3] - first[1])
+    second_area = max(0.0, second[2] - second[0]) * max(0.0, second[3] - second[1])
+    union = first_area + second_area - intersection
+    return intersection / union if union > 0 else 0.0
+
+
+def _label_path(image_path: Path) -> Path:
+    parts = list(image_path.parts)
+    if "images" not in parts:
+        raise ValueError(f"Cannot infer label path from {image_path}")
+    parts[parts.index("images")] = "labels"
+    return Path(*parts).with_suffix(".txt")
+
+
+def _size_binned_recall(model: Any, image_paths: list[Path], imgsz: int, device: str, limit: int = 1000) -> dict[str, Any]:
+    import cv2
+
+    totals = {"tiny": 0, "small": 0, "medium": 0}
+    matches = {"tiny": 0, "small": 0, "medium": 0}
+    used_images = 0
+    for path in image_paths[:limit]:
+        image = cv2.imread(str(path))
+        label_path = _label_path(path)
+        if image is None or not label_path.is_file():
+            continue
+        height, width = image.shape[:2]
+        scale = imgsz / max(height, width)
+        targets = []
+        for line in label_path.read_text(encoding="utf-8").splitlines():
+            values = [float(value) for value in line.split()]
+            if len(values) < 5:
+                continue
+            _, cx, cy, bw, bh = values[:5]
+            box_width, box_height = bw * width, bh * height
+            x1, y1 = cx * width - box_width / 2, cy * height - box_height / 2
+            max_scaled_side = max(box_width, box_height) * scale
+            size = "tiny" if max_scaled_side < 16 else "small" if max_scaled_side < 32 else "medium"
+            totals[size] += 1
+            targets.append((size, (x1, y1, x1 + box_width, y1 + box_height)))
+        result = model.predict(image, imgsz=imgsz, conf=0.001, iou=0.7, device=device, half=True, verbose=False)[0]
+        predictions = [tuple(float(value) for value in box.xyxy[0].tolist()) for box in result.boxes]
+        available = set(range(len(predictions)))
+        for size, target in targets:
+            best = max(available, key=lambda index: _xyxy_iou(target, predictions[index]), default=None)
+            if best is not None and _xyxy_iou(target, predictions[best]) >= 0.5:
+                matches[size] += 1
+                available.remove(best)
+        used_images += 1
+    return {
+        "images": used_images,
+        **{f"recall_{size}": matches[size] / totals[size] if totals[size] else 0.0 for size in totals},
+        **{f"instances_{size}": totals[size] for size in totals},
+    }
 
 
 def evaluate_detector(
@@ -194,6 +264,7 @@ def evaluate_detector(
         "weights_sha256": sha256_file(weights),
         "weights_bytes": weights.stat().st_size,
         "parameters": parameters,
+        "flops_g": _model_flops(model, imgsz),
         "precision": float(metrics.box.mp),
         "recall": float(metrics.box.mr),
         "f1": float(2 * metrics.box.mp * metrics.box.mr / (metrics.box.mp + metrics.box.mr))
@@ -212,6 +283,7 @@ def evaluate_detector(
         "meets_parameter_limit": parameters <= 10_100_000,
         "meets_weight_limit": weights.stat().st_size <= 25 * 1024 * 1024,
     }
+    row["size_binned_recall"] = _size_binned_recall(model, image_paths, imgsz, device)
     write_json(output, row)
     return row
 
