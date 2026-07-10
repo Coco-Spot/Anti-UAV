@@ -9,6 +9,7 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 .venv/
+*.egg-info/
 
 # Generated models: only explicitly selected deliverables are tracked
 *.pt

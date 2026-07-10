@@ -1,2 +1,0 @@
-[console_scripts]
-anti-uav = anti_uav.cli:main

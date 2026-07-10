@@ -1,9 +1,0 @@
-ultralytics==8.4.86
-opencv-contrib-python-headless<5,>=4.9
-numpy<3,>=1.26
-PyYAML<7,>=6.0
-matplotlib<4,>=3.8
-
-[dev]
-pytest<9,>=8
-ruff<1,>=0.9
