@@ -21,30 +21,30 @@ python -c "import torch; print(torch.__version__, torch.cuda.is_available(), tor
 
 ```bash
 anti-uav data inventory
-anti-uav data build-manifest --seed 42 --workers 8
+anti-uav data build-manifest --workers 8
 ```
 
 生成内容位于 `outputs/dataset/`：
 
 - `data_manifest.jsonl`：原图、标签、split 和 SHA-256；
-- `original_two_datasets.yaml`：Ultralytics 数据入口；
+- `detection_datasets.yaml`：Ultralytics 数据入口；
 - `train_images.txt` / `val_images.txt`：原图路径列表；
 - `data_summary.json`：数据量和重复检查摘要。
 
-正式训练清单应显示约 6277 张 train、2882 张 val。`data/tracking_yolo26` 和 `data/combined_yolo26` 不得出现在训练记录中。
+当前只启用 DUT detection，清单应显示 5200 张 train、2600 张 val。新增数据集后，数量必须等于各来源官方 train/val 之和；tracking 帧不得出现在检测训练记录中。
 
 ## 3. 训练三个候选模型
 
 ```bash
-anti-uav train detector --candidate yolo11n --seed 42 --epochs 10
+anti-uav train detector --candidate yolo11n
 ```
 
 ```bash
-anti-uav train detector --candidate yolo26n --seed 42 --epochs 10
+anti-uav train detector --candidate yolo26n
 ```
 
 ```bash
-anti-uav train detector --candidate yolo26s --seed 42 --epochs 10
+anti-uav train detector --candidate yolo26s
 ```
 
 权重输出：
@@ -122,7 +122,7 @@ anti-uav eval tracking-grid \
 
 ```bash
 anti-uav eval tracking-grid \
-  --weights models/drone_v3.1.pt \
+  --weights outputs/models/candidates/yolo26n-seed42.pt \
   --output-dir outputs/tracking-grid/smoke \
   --max-frames 20
 ```
@@ -131,43 +131,32 @@ smoke 结果只验证代码，不可作为正式性能结论。
 
 ## 7. 冻结配置后的 16 序列测试
 
-从 `grid_summary.json` 读取某算法的最佳参数，然后运行：
+从 `grid_summary.json` 读取某算法的最佳参数，复核其确实来自本轮验证序列，然后写入 `config/experiments/tracking.yaml` 的 `frozen_parameters`。不得从 smoke test 或测试集结果填写。
+
+配置冻结后，正式测试命令只需要指定本轮权重和算法：
 
 ```bash
 anti-uav eval tracking \
   --weights outputs/models/candidates/yolo26n-seed42.pt \
-  --algorithm tracktrack \
-  --sequences video01 video02 video03 video05 video06 video07 video08 video09 video10 video12 video13 video15 video16 video18 video19 video20 \
-  --track-high-thresh 0.25 \
-  --new-track-thresh 0.25 \
-  --track-buffer 30 \
-  --output benchmarks/latest/tracking/yolo26n-tracktrack-test.json
+  --algorithm tracktrack
 ```
 
-KCF 使用以下替代参数：
-
-```bash
---reacquire-interval 30 --lost-min-conf 0.35 --max-center-shift-ratio 0.28
-```
-
-测试序列不可用于再次调整阈值。
+命令自动读取 `test_sequences`、`runtime` 和该算法的冻结参数，并写入稳定的 benchmark 路径。冻结参数为空或不完整时会失败。测试序列不可用于再次调整阈值。
 
 ## 8. 四段展示视频
 
 ```bash
 anti-uav showcase \
   --weights outputs/models/candidates/yolo26n-seed42.pt \
-  --algorithm tracktrack \
-  --sequences video01 video07 video13 video18 \
-  --max-frames 1500 \
-  --output outputs/showcase_metrics.json \
-  --output-dir outputs/showcase
+  --algorithm tracktrack
 ```
+
+命令自动读取 `showcase_sequences`、`runtime` 和冻结参数。若要限制正式视频帧数，只修改 `tracking.yaml` 中的 `runtime.max_frames`；CLI 覆盖仅用于临时检查。
 
 正式推送前将视频转为 H.264，并控制每段不超过 25 MB：
 
 ```bash
-ffmpeg -i outputs/showcase/tracktrack_video01.mp4 -c:v libx264 -crf 26 -preset medium -pix_fmt yuv420p -movflags +faststart media/showcase/video01.mp4
+ffmpeg -i outputs/intermediate/showcase/videos/tracktrack_video01.mp4 -c:v libx264 -crf 26 -preset medium -pix_fmt yuv420p -movflags +faststart outputs/final/videos/benchmark/<version>/tracktrack_video01.mp4
 ```
 
 其他三个序列同理。
@@ -175,10 +164,12 @@ ffmpeg -i outputs/showcase/tracktrack_video01.mp4 -c:v libx264 -crf 26 -preset m
 ## 9. 提升最佳权重与验收
 
 ```bash
-mkdir -p artifacts/models media/showcase
+mkdir -p artifacts/models outputs/final/videos/benchmark/<version> outputs/final/videos/external/<version>
 cp outputs/models/candidates/yolo26n-seed42.pt artifacts/models/best_detector.pt
 anti-uav report
 anti-uav verify
 ```
+
+正式视频转码并验证帧数、编码和可播放性后，删除 `outputs/intermediate/showcase/`。每次改变输出逻辑时必须创建新的 `<version>`，不得覆盖或删除旧版本。smoke test 只写入独立的 `outputs/**/smoke/` 或 `outputs/smoke-*` 路径；检查通过后立即删除整个 smoke 结果目录，失败时保留用于排错。
 
 只有正式训练、检测评估、16 序列跟踪、四段视频和 `verify` 全部通过后，才能把权重或视频视为最终交付。

@@ -1,0 +1,19 @@
+sources:
+  dut_detection:
+    enabled: true
+    format: voc
+    root: data/dut/detection
+    train_images: train/img
+    train_annotations: train/xml
+    val_images: val/img
+    val_annotations: val/xml
+
+  # 暂不参与训练。只有取得来源方提供的标准 train/val 后才能启用；禁止随机重划分 images/all。
+  external_uav:
+    enabled: false
+    format: yolo
+    root: data/external/drone_dataset_uav
+    train_images: images/train
+    train_labels: labels/train
+    val_images: images/val
+    val_labels: labels/val

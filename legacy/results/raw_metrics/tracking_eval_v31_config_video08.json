@@ -1,0 +1,16 @@
+{
+  "sequence": "video08",
+  "frames": 1500,
+  "detector_runs": 343,
+  "detector_accepts": 125,
+  "elapsed_s": 30.51059204700141,
+  "fps": 49.163254442564,
+  "mean_iou": 0.7652342204576976,
+  "p10_iou": 0.5028901734104047,
+  "bad_iou_threshold": 0.2,
+  "bad_iou_frames": 50,
+  "bad_rate": 0.03333333333333333,
+  "weights": "models/drone_v3.1.pt",
+  "tracker": "kcf",
+  "det_imgsz": 640
+}

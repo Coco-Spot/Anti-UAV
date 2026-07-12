@@ -1,0 +1,24 @@
+[
+  {
+    "model": "v4_previous_dut_best",
+    "weights": "models/drone_v4.pt",
+    "data": "data/drone_dataset_uav_split.yaml",
+    "imgsz": 640,
+    "precision": 0.6238902522710532,
+    "recall": 0.47882986624405915,
+    "map50": 0.44824048783981785,
+    "map50_95": 0.13368014438417203,
+    "map75": 0.0483595888539458
+  },
+  {
+    "model": "v5_external_uav",
+    "weights": "models/drone_v5.pt",
+    "data": "data/drone_dataset_uav_split.yaml",
+    "imgsz": 640,
+    "precision": 0.7679032570607576,
+    "recall": 0.6139587991562012,
+    "map50": 0.7217828477829373,
+    "map50_95": 0.3427114466605428,
+    "map75": 0.2762731615438804
+  }
+]

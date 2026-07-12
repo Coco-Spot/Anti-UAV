@@ -184,26 +184,151 @@ def _custom_tracker_config(
     return target
 
 
-def _mot_result(result: Any, previous_id: int | None, previous_box: Box | None, frame_index: int) -> TrackResult:
+@dataclass(frozen=True, slots=True)
+class SingleTargetConfig:
+    min_confidence: float = 0.20
+    reacquire_confidence: float = 0.35
+    max_center_shift_ratio: float = 0.08
+    min_area_ratio: float = 0.35
+    max_area_ratio: float = 2.80
+    max_aspect_ratio_change: float = 2.0
+    reacquire_confirm_frames: int = 3
+    max_lost_frames: int = 30
+    smoothing_alpha: float = 0.65
+
+
+@dataclass(frozen=True, slots=True)
+class _MOTCandidate:
+    track_id: int
+    confidence: float
+    box: Box
+
+
+def _box_center(box: Box) -> tuple[float, float]:
+    return box[0] + box[2] / 2.0, box[1] + box[3] / 2.0
+
+
+def _smooth_box(previous: Box, current: Box, alpha: float) -> Box:
+    return tuple(alpha * now + (1.0 - alpha) * old for old, now in zip(previous, current, strict=True))  # type: ignore[return-value]
+
+
+class SingleTargetManager:
+    """Convert MOT candidates into one conservative, temporally stable target."""
+
+    def __init__(self, config: SingleTargetConfig) -> None:
+        self.config = config
+        self.track_id: int | None = None
+        self.box: Box | None = None
+        self.previous_box: Box | None = None
+        self.lost_frames = 0
+        self.pending_id: int | None = None
+        self.pending_count = 0
+
+    def _plausible(self, candidate: _MOTCandidate, shape: tuple[int, ...]) -> bool:
+        if self.box is None:
+            return True
+        height, width = shape[:2]
+        diagonal = (height**2 + width**2) ** 0.5
+        old_center = _box_center(self.box)
+        new_center = _box_center(candidate.box)
+        shift = ((old_center[0] - new_center[0]) ** 2 + (old_center[1] - new_center[1]) ** 2) ** 0.5
+        allowed_shift = self.config.max_center_shift_ratio * diagonal * max(1.0, 1.0 + self.lost_frames / 10.0)
+        old_area = self.box[2] * self.box[3]
+        new_area = candidate.box[2] * candidate.box[3]
+        area_ratio = new_area / old_area if old_area > 0 else 0.0
+        old_aspect = self.box[2] / self.box[3] if self.box[3] > 0 else 0.0
+        new_aspect = candidate.box[2] / candidate.box[3] if candidate.box[3] > 0 else 0.0
+        aspect_change = max(old_aspect / new_aspect, new_aspect / old_aspect) if old_aspect > 0 and new_aspect > 0 else float("inf")
+        return (
+            shift <= allowed_shift
+            and self.config.min_area_ratio <= area_ratio <= self.config.max_area_ratio
+            and aspect_change <= self.config.max_aspect_ratio_change
+        )
+
+    def _accept(self, candidate: _MOTCandidate, frame_index: int, *, reacquired: bool) -> TrackResult:
+        raw_box = candidate.box
+        if self.box is not None:
+            raw_box = _smooth_box(self.box, raw_box, self.config.smoothing_alpha)
+        self.previous_box = self.box
+        self.box = raw_box
+        self.track_id = candidate.track_id
+        self.lost_frames = 0
+        self.pending_id = None
+        self.pending_count = 0
+        state = TrackerState.REACQUIRED if reacquired else TrackerState.TRACKING
+        return TrackResult(frame_index, raw_box, state, candidate.confidence, candidate.track_id, True)
+
+    def update(self, candidates: list[_MOTCandidate], frame_index: int, shape: tuple[int, ...]) -> TrackResult:
+        eligible = [
+            item
+            for item in candidates
+            if item.confidence >= self.config.min_confidence and self._plausible(item, shape)
+        ]
+        if self.track_id is None and self.box is None:
+            if not eligible:
+                return TrackResult(frame_index, None, TrackerState.SEARCHING, detector_ran=True)
+            return self._accept(max(eligible, key=lambda item: item.confidence), frame_index, reacquired=False)
+
+        same_track = next((item for item in eligible if item.track_id == self.track_id), None)
+        if same_track is not None:
+            return self._accept(same_track, frame_index, reacquired=False)
+
+        self.lost_frames += 1
+        candidates_for_reacquire = [item for item in eligible if item.confidence >= self.config.reacquire_confidence]
+        best = max(candidates_for_reacquire, key=lambda item: (box_iou(item.box, self.box), item.confidence), default=None)
+        if best is not None:
+            if best.track_id == self.pending_id:
+                self.pending_count += 1
+            else:
+                self.pending_id = best.track_id
+                self.pending_count = 1
+            if self.pending_count >= self.config.reacquire_confirm_frames:
+                return self._accept(best, frame_index, reacquired=True)
+        else:
+            self.pending_id = None
+            self.pending_count = 0
+
+        if self.lost_frames > self.config.max_lost_frames:
+            self.track_id = None
+            self.box = None
+            self.previous_box = None
+            self.pending_id = None
+            self.pending_count = 0
+            return TrackResult(frame_index, None, TrackerState.SEARCHING, detector_ran=True)
+        return TrackResult(frame_index, None, TrackerState.LOST, detector_ran=True)
+
+
+def _mot_candidates(result: Any) -> list[_MOTCandidate]:
     if result.boxes is None or len(result.boxes) == 0:
-        return TrackResult(frame_index, None, TrackerState.LOST if previous_box else TrackerState.SEARCHING)
-    candidates = []
+        return []
+    candidates: list[_MOTCandidate] = []
     for index, item in enumerate(result.boxes):
         x1, y1, x2, y2 = (float(value) for value in item.xyxy[0].tolist())
         track_id = int(item.id[0]) if item.id is not None else index
         confidence = float(item.conf[0])
         box = (x1, y1, x2 - x1, y2 - y1)
-        same_id = 1.0 if previous_id is not None and track_id == previous_id else 0.0
-        continuity = box_iou(box, previous_box) if previous_box is not None else 0.0
-        candidates.append((same_id * 2 + continuity + confidence, track_id, confidence, box))
-    _, track_id, confidence, box = max(candidates, key=lambda row: row[0])
-    reacquired = previous_box is not None and previous_id is not None and track_id != previous_id
+        candidates.append(_MOTCandidate(track_id, confidence, box))
+    return candidates
+
+
+def _select_mot_result(
+    candidates: list[_MOTCandidate], previous_id: int | None, previous_box: Box | None, frame_index: int
+) -> TrackResult:
+    if not candidates:
+        return TrackResult(frame_index, None, TrackerState.LOST if previous_box else TrackerState.SEARCHING, detector_ran=True)
+    ranked = []
+    for item in candidates:
+        same_id = 1.0 if previous_id is not None and item.track_id == previous_id else 0.0
+        continuity = box_iou(item.box, previous_box) if previous_box is not None else 0.0
+        ranked.append((same_id * 2 + continuity + item.confidence, item))
+    selected = max(ranked, key=lambda row: row[0])[1]
+    reacquired = previous_box is not None and previous_id is not None and selected.track_id != previous_id
     return TrackResult(
         frame_index,
-        box,
+        selected.box,
         TrackerState.REACQUIRED if reacquired else TrackerState.TRACKING,
-        confidence,
-        track_id,
+        selected.confidence,
+        selected.track_id,
         detector_ran=True,
     )
 
@@ -271,6 +396,22 @@ def _sequence_metrics(
     thresholds = [step / 20 for step in range(21)]
     success_auc = statistics.mean(sum(iou >= threshold for iou in ious) / len(ious) for threshold in thresholds) if ious else 0.0
     elapsed_ms = sum(frame_times_ms)
+    frames = []
+    for prediction, gt, use, latency_ms in zip(predictions, ground_truth, eligible, frame_times_ms):
+        frames.append(
+            {
+                "frame_index": prediction.frame_index,
+                "box": list(prediction.box) if prediction.box is not None else None,
+                "state": prediction.state.value,
+                "confidence": prediction.confidence,
+                "track_id": prediction.track_id,
+                "detector_ran": prediction.detector_ran,
+                "eligible": use,
+                "ground_truth": list(gt) if gt is not None else None,
+                "iou": box_iou(prediction.box, gt),
+                "latency_ms": latency_ms,
+            }
+        )
     return {
         "sequence": sequence,
         "evaluated_frames": sum(eligible[: len(predictions)]),
@@ -289,6 +430,7 @@ def _sequence_metrics(
         "detector_call_rate": detector_runs / len(predictions) if predictions else 0.0,
         "fps": len(predictions) * 1000 / elapsed_ms if elapsed_ms else 0.0,
         "latency_p95_ms": sorted(frame_times_ms)[max(0, int(len(frame_times_ms) * 0.95) - 1)] if frame_times_ms else 0.0,
+        "frames": frames,
     }
 
 
@@ -310,6 +452,7 @@ def evaluate_tracking(
     reacquire_interval: int = 30,
     lost_min_conf: float = 0.35,
     max_center_shift_ratio: float = 0.28,
+    single_target: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     records = load_manifest(manifest_path)
     eligibility = {(row.sequence, row.frame_index): row.eligible for row in records if row.source == "dut_tracking"}
@@ -352,6 +495,11 @@ def evaluate_tracking(
             tracker_yaml = _custom_tracker_config(
                 algorithm, root / "outputs/tracker_configs", high_thresh, new_thresh, buffer
             )
+            target_manager = (
+                SingleTargetManager(SingleTargetConfig(**single_target))
+                if algorithm == "ocsort" and single_target is not None
+                else None
+            )
             previous_id = None
             previous_box = None
         else:
@@ -375,7 +523,11 @@ def evaluate_tracking(
                     half=True,
                     verbose=False,
                 )[0]
-                prediction = _mot_result(result, previous_id, previous_box, index)
+                candidates = _mot_candidates(result)
+                if target_manager is not None:
+                    prediction = target_manager.update(candidates, index, frame.shape)
+                else:
+                    prediction = _select_mot_result(candidates, previous_id, previous_box, index)
                 previous_id, previous_box = prediction.track_id, prediction.box
             frame_times.append((time.perf_counter() - start) * 1000)
             predictions.append(prediction)
@@ -412,9 +564,90 @@ def evaluate_tracking(
             "reacquire_interval": reacquire_interval,
             "lost_min_conf": lost_min_conf,
             "max_center_shift_ratio": max_center_shift_ratio,
+            "single_target": single_target,
         },
         "aggregate": aggregate,
         "per_sequence": per_sequence,
     }
     write_json(output, result)
     return result
+
+
+def track_video(
+    root: Path,
+    *,
+    source: Path,
+    output: Path,
+    weights: Path,
+    imgsz: int,
+    device: str,
+    high_thresh: float,
+    new_thresh: float,
+    buffer: int,
+    single_target: dict[str, Any],
+) -> dict[str, Any]:
+    """Run the frozen OC-SORT single-target pipeline on an arbitrary video."""
+    from ultralytics import YOLO
+
+    capture = cv2.VideoCapture(str(source))
+    if not capture.isOpened():
+        raise ValueError(f"Cannot open video: {source}")
+    fps = capture.get(cv2.CAP_PROP_FPS) or 25.0
+    width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    output.parent.mkdir(parents=True, exist_ok=True)
+    writer = cv2.VideoWriter(str(output), cv2.VideoWriter_fourcc(*"mp4v"), fps, (width, height))
+    if not writer.isOpened():
+        capture.release()
+        raise RuntimeError(f"Cannot open video writer: {output}")
+
+    model = YOLO(str(weights))
+    tracker_yaml = _custom_tracker_config("ocsort", root / "outputs/tracker_configs", high_thresh, new_thresh, buffer)
+    manager = SingleTargetManager(SingleTargetConfig(**single_target))
+    frames = 0
+    tracked_frames = 0
+    lost_frames = 0
+    started = time.perf_counter()
+    try:
+        while True:
+            ok, frame = capture.read()
+            if not ok:
+                break
+            result = model.track(
+                frame,
+                persist=True,
+                tracker=str(tracker_yaml),
+                imgsz=imgsz,
+                conf=0.05,
+                device=device,
+                half=True,
+                verbose=False,
+            )[0]
+            prediction = manager.update(_mot_candidates(result), frames, frame.shape)
+            tracked_frames += int(prediction.box is not None)
+            lost_frames += int(prediction.state in {TrackerState.LOST, TrackerState.SEARCHING})
+            writer.write(_draw(frame.copy(), prediction, source.stem))
+            frames += 1
+    finally:
+        writer.release()
+        capture.release()
+    elapsed = time.perf_counter() - started
+    return {
+        "source": source.as_posix(),
+        "output": output.as_posix(),
+        "weights": weights.as_posix(),
+        "algorithm": "ocsort_single_target",
+        "frames": frames,
+        "source_fps": fps,
+        "processing_fps": frames / elapsed if elapsed else 0.0,
+        "tracked_frames": tracked_frames,
+        "lost_frames": lost_frames,
+        "config": {
+            "imgsz": imgsz,
+            "device": device,
+            "high_thresh": high_thresh,
+            "new_thresh": new_thresh,
+            "buffer": buffer,
+            "single_target": single_target,
+        },
+    }

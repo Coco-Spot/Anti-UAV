@@ -20,3 +20,7 @@ limits:
   detection_fps_batch1: 30
   pipeline_fps: 25
   peak_vram_bytes: 4294967296
+evaluation:
+  samples: 500
+  warmup: 50
+  size_samples: 1000

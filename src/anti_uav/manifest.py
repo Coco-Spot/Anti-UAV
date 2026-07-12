@@ -1,7 +1,6 @@
-"""Inventory the two original datasets without copying or augmenting images."""
+"""Build manifests from original datasets without modifying their directories."""
 from __future__ import annotations
 
-import hashlib
 import json
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
@@ -42,12 +41,6 @@ def _hash_many(paths: Iterable[Path], workers: int) -> dict[Path, str]:
     with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
         values = pool.map(sha256_file, paths)
     return dict(zip(paths, values))
-
-
-def _seeded_split(content_hash: str, seed: int, train_ratio: float) -> str:
-    key = hashlib.sha256(f"{seed}:{content_hash}".encode()).digest()
-    value = int.from_bytes(key[:8], "big") / 2**64
-    return "train" if value < train_ratio else "val"
 
 
 def _convert_dut_xml(xml_path: Path, label_path: Path) -> None:
@@ -92,23 +85,25 @@ def _validate_yolo_label(path: Path) -> None:
             raise ValueError(f"Out-of-bounds YOLO label at {path}:{line_number}")
 
 
-def _prepare_dut_detection(dut: Path) -> None:
-    """Create only the allowed XML-to-YOLO labels and image-directory symlinks."""
+def _prepare_dut_detection(dut: Path, output_dir: Path, config: dict) -> None:
+    """Create the YOLO-compatible DUT view under outputs, never under data."""
     for split in ("train", "val"):
-        image_dir = dut / split / "img"
-        xml_dir = dut / split / "xml"
+        image_dir = dut / config[f"{split}_images"]
+        xml_dir = dut / config[f"{split}_annotations"]
         if not image_dir.is_dir() or not xml_dir.is_dir():
             raise FileNotFoundError(f"Missing DUT original {split} img/xml directories")
-        image_link = dut / split / "images"
+        view_dir = output_dir / "views/dut_detection" / split
+        view_dir.mkdir(parents=True, exist_ok=True)
+        image_link = view_dir / "images"
         if not image_link.exists() and not image_link.is_symlink():
-            image_link.symlink_to("img", target_is_directory=True)
+            image_link.symlink_to(image_dir.resolve(), target_is_directory=True)
         if image_link.resolve() != image_dir.resolve():
             raise ValueError(f"Unexpected DUT image link target: {image_link}")
         for image in _images(image_dir):
             xml_path = xml_dir / f"{image.stem}.xml"
             if not xml_path.is_file():
                 raise FileNotFoundError(f"Missing DUT XML annotation: {xml_path}")
-            label_path = dut / split / "labels" / f"{image.stem}.txt"
+            label_path = view_dir / "labels" / f"{image.stem}.txt"
             _convert_dut_xml(xml_path, label_path)
             _validate_yolo_label(label_path)
 
@@ -123,11 +118,8 @@ def inventory_original_datasets(root: Path) -> dict:
         "external_uav_all": len(_images(external / "images/all")),
         "tracking_sequences": len([p for p in tracking.glob("video*") if p.is_dir()]),
         "tracking_frames": sum(len(_images(p)) for p in tracking.glob("video*") if p.is_dir()),
-        "excluded_derived_paths": [
-            "data/tracking_yolo26",
-            "data/combined_yolo26",
-            "data/external_sources",
-        ],
+        "data_policy": "original_downloads_only",
+        "external_uav_enabled": False,
     }
     return rows
 
@@ -136,44 +128,79 @@ def build_manifest(
     root: Path,
     output_dir: Path,
     *,
-    seed: int = 42,
-    external_train_ratio: float = 0.8,
+    config_path: Path | None = None,
     workers: int = 8,
 ) -> dict:
     root = root.resolve()
-    dut = root / "data/dut/detection"
-    external = root / "data/external/drone_dataset_uav"
+    output_dir = output_dir.resolve()
+    try:
+        output_dir.relative_to(root)
+    except ValueError as error:
+        raise ValueError("dataset outputs must stay inside the repository") from error
+    config_path = (config_path or root / "config/datasets/detection.yaml").resolve()
+    config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    sources = config.get("sources") if isinstance(config, dict) else None
+    if not isinstance(sources, dict) or not sources:
+        raise ValueError("dataset config must contain a non-empty sources mapping")
+
+    dut_config = sources.get("dut_detection")
+    if not isinstance(dut_config, dict) or dut_config.get("enabled") is not True or dut_config.get("format") != "voc":
+        raise ValueError("dut_detection must be enabled with format: voc")
+    dut = root / dut_config["root"]
     tracking_images = root / "data/dut/tracking/Anti-UAV-Tracking-V0"
     tracking_gt = root / "data/dut/tracking/Anti-UAV-Tracking-V0GT"
     required = [
-        dut / "train/img",
-        dut / "train/xml",
-        dut / "val/img",
-        dut / "val/xml",
-        external / "images/all",
-        external / "labels/all",
+        dut / dut_config["train_images"],
+        dut / dut_config["train_annotations"],
+        dut / dut_config["val_images"],
+        dut / dut_config["val_annotations"],
         tracking_images,
         tracking_gt,
     ]
+    enabled_sources = ["dut_detection"]
+    yolo_sources: list[tuple[str, Path, dict]] = []
+    for source_name, source_config in sources.items():
+        if source_name == "dut_detection" or not isinstance(source_config, dict) or source_config.get("enabled") is not True:
+            continue
+        if source_config.get("format") != "yolo":
+            raise ValueError(f"{source_name}.format must be yolo")
+        source_root = root / source_config["root"]
+        train_images_dir = source_root / source_config["train_images"]
+        val_images_dir = source_root / source_config["val_images"]
+        if train_images_dir.resolve() == val_images_dir.resolve():
+            raise ValueError(f"{source_name} must provide distinct predefined train/val directories")
+        for split in ("train", "val"):
+            required.extend(
+                [source_root / source_config[f"{split}_images"], source_root / source_config[f"{split}_labels"]]
+            )
+        enabled_sources.append(source_name)
+        yolo_sources.append((source_name, source_root, source_config))
+
     missing = [p.as_posix() for p in required if not p.exists()]
     if missing:
         raise FileNotFoundError(f"Missing original dataset paths: {missing}")
-    _prepare_dut_detection(dut)
+    _prepare_dut_detection(dut, output_dir, dut_config)
 
-    dut_items: list[tuple[str, Path, Path, Path]] = []
+    detection_items: list[tuple[str, str, Path, Path, Path]] = []
     for split in ("train", "val"):
-        for raw_image in _images(dut / split / "img"):
-            logical_image = dut / split / "images" / raw_image.name
-            label = dut / split / "labels" / f"{raw_image.stem}.txt"
+        image_dir = dut / dut_config[f"{split}_images"]
+        view_dir = output_dir / "views/dut_detection" / split
+        for raw_image in _images(image_dir):
+            logical_image = view_dir / "images" / raw_image.name
+            label = view_dir / "labels" / f"{raw_image.stem}.txt"
             if label.is_file():
-                dut_items.append((split, raw_image, logical_image, label))
+                detection_items.append(("dut_detection", split, raw_image, logical_image, label))
 
-    external_items: list[tuple[Path, Path]] = []
-    for image in _images(external / "images/all"):
-        label = external / "labels/all" / f"{image.stem}.txt"
-        if label.is_file():
-            _validate_yolo_label(label)
-            external_items.append((image, label))
+    for source_name, source_root, source_config in yolo_sources:
+        for split in ("train", "val"):
+            image_dir = source_root / source_config[f"{split}_images"]
+            label_dir = source_root / source_config[f"{split}_labels"]
+            for image in _images(image_dir):
+                label = label_dir / f"{image.stem}.txt"
+                if not label.is_file():
+                    raise FileNotFoundError(f"Missing YOLO label: {label}")
+                _validate_yolo_label(label)
+                detection_items.append((source_name, split, image, image, label))
 
     tracking_items: list[tuple[str, int, Path, Path]] = []
     for seq_dir in sorted(p for p in tracking_images.glob("video*") if p.is_dir()):
@@ -184,19 +211,19 @@ def build_manifest(
             tracking_items.append((seq_dir.name, index, image, gt_path))
 
     hashes = _hash_many(
-        [item[1] for item in dut_items] + [item[0] for item in external_items] + [item[2] for item in tracking_items],
+        [item[2] for item in detection_items] + [item[2] for item in tracking_items],
         workers,
     )
-    train_hashes = {hashes[raw] for split, raw, _, _ in dut_items if split == "train"}
+    train_hashes = {hashes[raw] for _, split, raw, _, _ in detection_items if split == "train"}
 
     records: list[ManifestRecord] = []
-    for split, raw_image, logical_image, label in dut_items:
+    for source_name, split, raw_image, logical_image, label in detection_items:
         digest = hashes[raw_image]
         eligible = not (split == "val" and digest in train_hashes)
         records.append(
             ManifestRecord(
-                sample_id=f"dut_detection:{split}:{raw_image.stem}",
-                source="dut_detection",
+                sample_id=f"{source_name}:{split}:{raw_image.stem}",
+                source=source_name,
                 sequence=None,
                 frame_index=None,
                 image_path=logical_image.relative_to(root).as_posix(),
@@ -204,24 +231,7 @@ def build_manifest(
                 split=split,
                 sha256=digest,
                 eligible=eligible,
-                excluded_reason=None if eligible else "duplicate_of_dut_train",
-            )
-        )
-
-    external_splits: dict[str, str] = {}
-    for image, label in external_items:
-        digest = hashes[image]
-        split = external_splits.setdefault(digest, _seeded_split(digest, seed, external_train_ratio))
-        records.append(
-            ManifestRecord(
-                sample_id=f"external_uav:{image.stem}",
-                source="external_uav",
-                sequence=None,
-                frame_index=None,
-                image_path=image.relative_to(root).as_posix(),
-                label_path=label.relative_to(root).as_posix(),
-                split=split,
-                sha256=digest,
+                excluded_reason=None if eligible else "duplicate_of_detection_train",
             )
         )
 
@@ -260,7 +270,7 @@ def build_manifest(
     val_txt = output_dir / "val_images.txt"
     train_txt.write_text("\n".join(p.as_posix() for p in train_images) + "\n", encoding="utf-8")
     val_txt.write_text("\n".join(p.as_posix() for p in val_images) + "\n", encoding="utf-8")
-    data_yaml = output_dir / "original_two_datasets.yaml"
+    data_yaml = output_dir / "detection_datasets.yaml"
     data_yaml.write_text(
         yaml.safe_dump(
             {
@@ -280,8 +290,8 @@ def build_manifest(
         counts[key] = counts.get(key, 0) + 1
     summary = {
         "schema_version": 1,
-        "seed": seed,
-        "external_train_ratio": external_train_ratio,
+        "dataset_config": config_path.relative_to(root).as_posix(),
+        "enabled_detection_sources": enabled_sources,
         "records": len(records),
         "training_images": len(train_images),
         "validation_images": len(val_images),
@@ -289,7 +299,6 @@ def build_manifest(
         "counts": counts,
         "showcase_sequences": sorted(SHOWCASE_SEQUENCES),
         "tracking_validation_sequences": sorted(TRACKING_VALIDATION),
-        "excluded_derived_paths": ["data/tracking_yolo26", "data/combined_yolo26", "data/external_sources"],
         "manifest": manifest_path.resolve().relative_to(root).as_posix(),
         "data_yaml": data_yaml.resolve().relative_to(root).as_posix(),
     }

@@ -1,6 +1,6 @@
 # Anti-UAV 轻量检测与追踪研究
 
-当前研究分支使用模块化单体架构，对 YOLO11n、YOLO26n、YOLO26s 和五种跟踪器执行可复现的 10-epoch 快速评估。检测训练只读取两个原始下载数据集：DUT Anti-UAV 与 Drone Dataset (UAV)；`data/tracking_yolo26`、`data/combined_yolo26` 和其他本地派生样本明确排除。
+当前研究分支使用模块化单体架构，对 YOLO11n、YOLO26n、YOLO26s 和五种跟踪器执行可复现的 10-epoch 快速评估。`data/` 只保存原始下载数据；检测训练只读取数据配置中启用的数据集及其来源方提供的 train/val，不读取本地派生样本。当前仅启用 DUT Anti-UAV detection，external UAV 暂停使用。
 
 当前状态：代码、配置和数据清单已就绪；按要求暂停正式训练，因此仓库暂不提供三模型性能结论、最佳新权重或会议报告。
 
@@ -18,12 +18,14 @@ anti-uav benchmark --name yolo11n-seed42 \
 
 统一命令还包括 `eval detection`、`eval tracking`、`export`、`showcase`、`report` 和 `verify`。所有训练运行都会保存数据清单哈希、权重哈希、代码提交、硬件、环境、完整配置和原始指标。
 
-完整操作步骤见 [`docs/RUNBOOK.md`](docs/RUNBOOK.md)，参数含义和修改方法见 [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md)。
+完整操作步骤见 [`docs/RUNBOOK.md`](docs/RUNBOOK.md)，参数含义和修改方法见 [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md)。架构边界、正式评估协议和交付标准分别见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)、[`docs/EVALUATION_PROTOCOL.md`](docs/EVALUATION_PROTOCOL.md) 和 [`docs/DELIVERY_CHECKLIST.md`](docs/DELIVERY_CHECKLIST.md)。
+
+模糊、低对比度及无人机与建筑背景颜色接近时的失效原因、推理门控、困难样本微调和验证顺序见 [`docs/DIFFICULT_SCENES.md`](docs/DIFFICULT_SCENES.md)。该说明将 CSRT 定位为待独立评测的短时补位候选，不以传统相关滤波替代当前 detector-first 基线。
 
 ## 数据边界
 
-- 检测训练：DUT detection 原始 train；Drone Dataset (UAV) 原始图片按 SHA-256 固定 80/20 划分。
-- 检测验证：DUT detection 原始 val 与 external UAV 的固定 val。
+- 检测训练：所有启用数据集的原始 train；当前仅 DUT detection train。
+- 检测验证：所有启用数据集的原始 val；当前仅 DUT detection val。
 - 跟踪调参：`video04`、`video11`、`video14`、`video17`。
 - 跟踪测试：其余 16 个 DUT 原始 tracking 序列。
 - 跟踪帧不加入检测训练；GT 只用于评价，禁止用于 tracker 初始化或回退。
@@ -48,6 +50,6 @@ anti-uav benchmark --name yolo11n-seed42 \
 
 已验证该环境为 `torch 2.12.1+cu130`，CUDA 可用，GPU 为 RTX 4060 Laptop GPU。
 
-## 历史兼容
+## 历史归档
 
-`scripts/` 和 `models/drone_v3.1.pt` 仅为旧流程兼容与结果追溯保留。旧权重使用过本轮排除的本地派生数据，不能进入 v2 三模型排名，也不能作为最终推荐权重。新的实验只使用 `anti-uav` CLI 与 `config/experiments/lightweight_*.yaml`。
+旧流程的关键源码、最终权重和真实指标摘要统一保存在 [`legacy/`](legacy/README.md)。旧权重使用过本轮排除的本地派生数据，不能进入当前三模型排名，也不能作为最终推荐权重。新的实验只使用 `anti-uav` CLI 与 `config/experiments/detection.yaml`、`config/experiments/tracking.yaml`。

@@ -5,7 +5,7 @@ import itertools
 from pathlib import Path
 from typing import Any
 
-from .config import load_config
+from .config import load_config, validate_tracking_config
 from .runtime import write_json
 from .tracking import evaluate_tracking
 
@@ -21,7 +21,7 @@ def run_tracking_grid(
     imgsz: int = 640,
     device: str = "0",
 ) -> dict[str, Any]:
-    config = load_config(config_path)
+    config = validate_tracking_config(load_config(config_path))
     sequences = list(config["validation_sequences"])
     output_dir.mkdir(parents=True, exist_ok=True)
     rows = []

@@ -135,14 +135,16 @@ def box_shape_ok(box, shape, args) -> bool:
     )
 
 
-def draw(frame, box, ok, idx, tracker_name, seq):
-    x, y, w, h = sanitize_box(box, frame.shape)
+def draw(frame, box, ok, idx, tracker_name, seq, algorithm_tag=None):
     color = (40, 220, 80) if ok else (0, 0, 255)
-    cv2.rectangle(frame, (x, y), (x + w, y + h), color, 2)
+    if box is not None:
+        x, y, w, h = sanitize_box(box, frame.shape)
+        cv2.rectangle(frame, (x, y), (x + w, y + h), color, 2)
+    label = algorithm_tag or tracker_name.upper()
     cv2.putText(
         frame,
-        f"drone {seq} {tracker_name.upper()} #{idx}",
-        (max(0, x), max(24, y - 8)),
+        f"{label} | {seq} | frame {idx} | {'TRACKED' if ok else 'SEARCHING'}",
+        (16, 32),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.65,
         color,
@@ -225,24 +227,35 @@ def add_detector_tracking_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--min-aspect", type=float, default=0.25)
     parser.add_argument("--max-aspect", type=float, default=8.0)
     parser.add_argument("--max-center-shift-ratio", type=float, default=0.28)
+    parser.add_argument(
+        "--detector-only-init",
+        action="store_true",
+        help="Initialize only from detector output; never read GT boxes during inference.",
+    )
+    parser.add_argument("--algorithm-tag", default=None, help="Algorithm label burned into every output frame.")
 
 
 def run_dut_sequence(seq_dir: Path, gt_file: Path, out_file: Path, args, detector=None) -> None:
     frames = sorted(seq_dir.glob("*.jpg"))
-    boxes = read_boxes(gt_file)
-    start, box = first_valid(boxes)
-    frames = frames[start : start + args.max_frames]
+    if args.detector_only_init:
+        start, box = 0, None
+    else:
+        boxes = read_boxes(gt_file)
+        start, box = first_valid(boxes)
+    frame_limit = args.max_frames if args.max_frames > 0 else len(frames)
+    frames = frames[start : start + frame_limit]
     if not frames:
         raise ValueError(f"No frames for {seq_dir}")
     first = cv2.imread(str(frames[0]))
     if first is None:
         raise ValueError(f"Cannot read {frames[0]}")
     first, scale = resize_frame_with_scale(first, args.resize_width)
-    box = sanitize_box(scale_box(box, scale), first.shape)
+    if box is not None:
+        box = sanitize_box(scale_box(box, scale), first.shape)
     h, w = first.shape[:2]
     box, source = detect_box(detector, first, box, args, initial=True)
     print(f"  init={source} box={box}")
-    tracker = reset_tracker(args.tracker, first, box)
+    tracker = reset_tracker(args.tracker, first, box) if box is not None else None
     out_file.parent.mkdir(parents=True, exist_ok=True)
     writer = cv2.VideoWriter(str(out_file), cv2.VideoWriter_fourcc(*"mp4v"), args.fps, (w, h))
     if not writer.isOpened():
@@ -250,16 +263,28 @@ def run_dut_sequence(seq_dir: Path, gt_file: Path, out_file: Path, args, detecto
     det_runs = 1 if detector is not None else 0
     t0 = time.perf_counter()
     try:
-        writer.write(draw(first.copy(), box, True, start + 1, args.tracker, seq_dir.name))
+        writer.write(
+            draw(
+                first.copy(), box, tracker is not None, start + 1, args.tracker, seq_dir.name, args.algorithm_tag
+            )
+        )
         for offset, frame_path in enumerate(frames[1:], start=1):
             frame = cv2.imread(str(frame_path))
             if frame is None:
                 continue
             frame = resize_frame(frame, args.resize_width)
-            ok, box = tracker.update(frame)
-            box = sanitize_box(box, frame.shape)
+            if tracker is None:
+                box, source = detect_box(detector, frame, None, args, initial=True)
+                det_runs += 1
+                ok = box is not None
+                if ok:
+                    tracker = reset_tracker(args.tracker, frame, box)
+            else:
+                ok, box = tracker.update(frame)
+                box = sanitize_box(box, frame.shape)
             should_detect = detector is not None and (
-                not ok or (args.reacquire_interval > 0 and offset % args.reacquire_interval == 0)
+                tracker is not None
+                and (not ok or (args.reacquire_interval > 0 and offset % args.reacquire_interval == 0))
             )
             if should_detect:
                 det_runs += 1
@@ -269,7 +294,9 @@ def run_dut_sequence(seq_dir: Path, gt_file: Path, out_file: Path, args, detecto
                     box = sanitize_box(new_box, frame.shape)
                     ok = True
                     tracker = reset_tracker(args.tracker, frame, box)
-            writer.write(draw(frame, box, bool(ok), start + offset + 1, args.tracker, seq_dir.name))
+            writer.write(
+                draw(frame, box, bool(ok), start + offset + 1, args.tracker, seq_dir.name, args.algorithm_tag)
+            )
     finally:
         writer.release()
     elapsed = time.perf_counter() - t0
@@ -294,7 +321,8 @@ def dut_videos(args) -> int:
         raise SystemExit(f"Need {args.num_videos} sequences, found {len(seqs)}")
     detector = YOLO(args.detector_weights) if args.detector_weights else None
     for i, (seq_dir, gt) in enumerate(seqs[: args.num_videos], start=1):
-        out = args.output_dir / f"counter_uav_tracking_{i}_{seq_dir.name}.mp4"
+        stem = f"counter_uav_tracking_{i}" if not args.algorithm_tag else args.algorithm_tag.lower().replace(" + ", "_").replace(" ", "_")
+        out = args.output_dir / f"{stem}_{seq_dir.name}.mp4"
         print(f"{seq_dir} -> {out}")
         run_dut_sequence(seq_dir, gt, out, args, detector)
     return 0

@@ -2,6 +2,7 @@
 /data/
 /runs/
 /outputs/
+/benchmarks/latest/
 
 # Python caches and local environments
 __pycache__/
@@ -17,12 +18,11 @@ __pycache__/
 *.onnx
 *.engine
 *.torchscript
-!/models/drone_v3.1.pt
+!/legacy/models/drone_v3.1.pt
 !/artifacts/models/best_detector.pt
 
-# Generated media: only curated showcase videos are tracked
+# Generated media outside outputs is never a final deliverable
 *.mp4
-!/media/showcase/*.mp4
 
 # Local meeting deliverables
 /anti_uav_algorithm_review_2026-07-10.pptx

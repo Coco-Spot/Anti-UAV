@@ -2,7 +2,7 @@
 
 ## 检测训练
 
-默认配置：`config/experiments/lightweight_detection.yaml`
+默认配置：`config/experiments/detection.yaml`
 
 | 字段 | 默认值 | 修改影响 |
 | --- | ---: | --- |
@@ -13,23 +13,28 @@
 | `seed` | 42 | 三模型公平比较必须保持一致 |
 | `close_mosaic` | 3 | 10-epoch 训练最后 3 轮关闭 Mosaic |
 | `standard_online_augmentation` | true | 保留官方在线增强，不产生本地增强数据集 |
+| `evaluation.samples` | 500 | batch-1 性能正式采样数 |
+| `evaluation.warmup` | 50 | 性能测量前的预热次数 |
+| `evaluation.size_samples` | 1000 | 尺寸分组指标的最大采样数 |
 
-CLI 参数优先于 YAML 中的实验预算。例如：
+CLI 参数仅用于临时调试并优先于 YAML。例如：
 
 ```bash
 anti-uav train detector --candidate yolo26s --epochs 10 --batch 4
 ```
 
 模型名称仅允许 `yolo11n`、`yolo26n`、`yolo26s`。
+正式运行应直接使用 YAML 值，并将解析后的完整配置写入运行清单。
 
 ## 数据
 
-默认配置：`config/datasets/original_two.yaml`
+默认配置：`config/datasets/detection.yaml`
 
-- DUT 使用原始 `train`/`val`；
-- external UAV 使用原始 `images/all` 与 `labels/all`，按 SHA-256 和 seed 42 固定 80/20；
-- 修改 `split_seed` 会改变 external UAV 的划分，已有候选将不再能直接横向比较；
-- 不要把 `tracking_yolo26` 或 `combined_yolo26` 加回 sources。
+- 只有 `enabled: true` 的数据源参与检测训练和验证；
+- 每个数据源必须显式提供不同的 train/val 目录，训练时合并各 train，验证时合并各 val；
+- DUT 的 XML→YOLO 标签和兼容视图生成在 `outputs/dataset/`，不会写回 `data/`；
+- external UAV 当前禁用；以后只有取得来源方提供的标准 train/val 后才能启用，禁止随机重划分 `images/all`；
+- tracking 原始帧只用于追踪评估，不加入检测 sources。
 
 修改数据配置后必须重新运行：
 
@@ -41,19 +46,39 @@ anti-uav data build-manifest
 
 ## 跟踪
 
-默认配置：`config/experiments/lightweight_tracking.yaml`
+默认配置：`config/experiments/tracking.yaml`
 
 - `validation_sequences` 仅用于参数搜索；
-- 其余 16 个序列固定为测试集；
+- `test_sequences` 明确列出冻结参数后的 16 个测试序列；
+- `showcase_sequences` 只控制代表性视频序列；
+- `runtime` 统一管理 `imgsz`、`device` 和 `max_frames`；
 - `mot_grid` 控制 ByteTrack、BoT-SORT、OC-SORT、TrackTrack；
 - `kcf_grid` 控制 detector-first KCF；
+- `selection_rule` 固定为 Success AUC、FPS、bad rate 的顺序；
+- `frozen_parameters` 保存验证搜索后选定的参数；
 - BoT-SORT 和 TrackTrack 的 ReID 在代码中强制关闭，以保持轻量化。
 
 缩小网格可加快初测，但正式对比必须给两个检测器使用同一网格。
 
+网格搜索完成后，将 `grid_summary.json` 中选定参数写入同一份配置。例如：
+
+```yaml
+frozen_parameters:
+  tracktrack:
+    high_thresh: 0.25
+    new_thresh: 0.25
+    buffer: 30
+  kcf:
+    reacquire_interval: 30
+    lost_min_conf: 0.35
+    max_center_shift_ratio: 0.28
+```
+
+这些值必须来自本轮验证运行；在映射为空或字段不完整时，正式测试和展示命令会快速失败。CLI 阈值参数仍可用于 smoke test，但不能代替正式冻结记录。
+
 ## 轻量门槛
 
-默认门槛位于 `lightweight_detection.yaml` 的 `limits`：
+默认门槛位于 `detection.yaml` 的 `limits`：
 
 - 参数量 ≤ 10.1M；
 - 权重/导出文件 ≤ 25 MB；

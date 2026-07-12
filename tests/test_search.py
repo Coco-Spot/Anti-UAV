@@ -6,9 +6,13 @@ from anti_uav import search
 def test_tracking_grid_selects_success_auc_without_composite_score(tmp_path: Path, monkeypatch):
     config = tmp_path / "tracking.yaml"
     config.write_text(
-        "trackers: [kcf]\nvalidation_sequences: [video04]\n"
+        "detectors: top_2_validation_pareto\ntrackers: [kcf]\n"
+        "validation_sequences: [video04]\ntest_sequences: [video01]\n"
+        "showcase_sequences: [video01]\nruntime: {imgsz: 640, device: 0, max_frames: 0}\n"
+        "mot_grid: {track_high_thresh: [0.25], new_track_thresh: [0.25], track_buffer: [30]}\n"
         "kcf_grid:\n  reacquire_interval: [15, 30]\n  lost_min_conf: [0.35]\n"
-        "  max_center_shift_ratio: [0.28]\n",
+        "  max_center_shift_ratio: [0.28]\nfrozen_parameters: {}\n"
+        "selection_rule:\n  priority: [success_auc, fps, bad_rate_iou20]\n  directions: [max, max, min]\n",
         encoding="utf-8",
     )
 
