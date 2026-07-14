@@ -13,7 +13,7 @@ import yaml
 
 from .detection import UltralyticsDetector
 from .manifest import load_manifest
-from .runtime import write_json
+from .runtime import environment_info, git_commit, hardware_info, sha256_file, utc_now, write_json
 from .types import Box, Detection, TrackResult, TrackerState
 
 
@@ -189,6 +189,7 @@ class SingleTargetConfig:
     min_confidence: float = 0.20
     reacquire_confidence: float = 0.35
     max_center_shift_ratio: float = 0.08
+    max_shift_expansion: float = 2.0
     min_area_ratio: float = 0.35
     max_area_ratio: float = 2.80
     max_aspect_ratio_change: float = 2.0
@@ -222,21 +223,29 @@ class SingleTargetManager:
         self.previous_box: Box | None = None
         self.lost_frames = 0
         self.pending_id: int | None = None
+        self.pending_box: Box | None = None
         self.pending_count = 0
 
-    def _plausible(self, candidate: _MOTCandidate, shape: tuple[int, ...]) -> bool:
-        if self.box is None:
+    def _plausible_against(
+        self,
+        candidate: _MOTCandidate,
+        reference: Box | None,
+        shape: tuple[int, ...],
+        *,
+        shift_expansion: float,
+    ) -> bool:
+        if reference is None:
             return True
         height, width = shape[:2]
         diagonal = (height**2 + width**2) ** 0.5
-        old_center = _box_center(self.box)
+        old_center = _box_center(reference)
         new_center = _box_center(candidate.box)
         shift = ((old_center[0] - new_center[0]) ** 2 + (old_center[1] - new_center[1]) ** 2) ** 0.5
-        allowed_shift = self.config.max_center_shift_ratio * diagonal * max(1.0, 1.0 + self.lost_frames / 10.0)
-        old_area = self.box[2] * self.box[3]
+        allowed_shift = self.config.max_center_shift_ratio * diagonal * shift_expansion
+        old_area = reference[2] * reference[3]
         new_area = candidate.box[2] * candidate.box[3]
         area_ratio = new_area / old_area if old_area > 0 else 0.0
-        old_aspect = self.box[2] / self.box[3] if self.box[3] > 0 else 0.0
+        old_aspect = reference[2] / reference[3] if reference[3] > 0 else 0.0
         new_aspect = candidate.box[2] / candidate.box[3] if candidate.box[3] > 0 else 0.0
         aspect_change = max(old_aspect / new_aspect, new_aspect / old_aspect) if old_aspect > 0 and new_aspect > 0 else float("inf")
         return (
@@ -244,6 +253,80 @@ class SingleTargetManager:
             and self.config.min_area_ratio <= area_ratio <= self.config.max_area_ratio
             and aspect_change <= self.config.max_aspect_ratio_change
         )
+
+    def _plausible(self, candidate: _MOTCandidate, shape: tuple[int, ...]) -> bool:
+        shift_expansion = min(
+            self.config.max_shift_expansion,
+            max(1.0, 1.0 + self.lost_frames / 10.0),
+        )
+        return self._plausible_against(
+            candidate,
+            self.box,
+            shape,
+            shift_expansion=shift_expansion,
+        )
+
+    def _clear_pending(self) -> None:
+        self.pending_id = None
+        self.pending_box = None
+        self.pending_count = 0
+
+    def _clear_active(self) -> None:
+        self.track_id = None
+        self.box = None
+        self.previous_box = None
+        self.lost_frames = 0
+        self._clear_pending()
+
+    def _confirm(self, candidate: _MOTCandidate, shape: tuple[int, ...]) -> bool:
+        continues_pending = (
+            candidate.track_id == self.pending_id
+            and self.pending_box is not None
+            and self._plausible_against(candidate, self.pending_box, shape, shift_expansion=1.0)
+        )
+        if continues_pending:
+            self.pending_count += 1
+        else:
+            self.pending_id = candidate.track_id
+            self.pending_count = 1
+        self.pending_box = candidate.box
+        return self.pending_count >= self.config.reacquire_confirm_frames
+
+    def _confirmation_candidate(
+        self,
+        candidates: list[_MOTCandidate],
+        shape: tuple[int, ...],
+        *,
+        use_active_iou: bool,
+    ) -> _MOTCandidate | None:
+        pending = next(
+            (
+                item
+                for item in candidates
+                if item.track_id == self.pending_id
+                and self._plausible_against(item, self.pending_box, shape, shift_expansion=1.0)
+            ),
+            None,
+        )
+        if pending is not None:
+            return pending
+        if use_active_iou:
+            return max(candidates, key=lambda item: (box_iou(item.box, self.box), item.confidence), default=None)
+        return max(candidates, key=lambda item: item.confidence, default=None)
+
+    def _update_searching(
+        self, candidates: list[_MOTCandidate], frame_index: int, shape: tuple[int, ...]
+    ) -> TrackResult:
+        candidates_for_acquire = [
+            item for item in candidates if item.confidence >= self.config.reacquire_confidence
+        ]
+        best = self._confirmation_candidate(candidates_for_acquire, shape, use_active_iou=False)
+        if best is None:
+            self._clear_pending()
+            return TrackResult(frame_index, None, TrackerState.SEARCHING, detector_ran=True)
+        if self._confirm(best, shape):
+            return self._accept(best, frame_index, reacquired=False)
+        return TrackResult(frame_index, None, TrackerState.SEARCHING, detector_ran=True)
 
     def _accept(self, candidate: _MOTCandidate, frame_index: int, *, reacquired: bool) -> TrackResult:
         raw_box = candidate.box
@@ -253,48 +336,40 @@ class SingleTargetManager:
         self.box = raw_box
         self.track_id = candidate.track_id
         self.lost_frames = 0
-        self.pending_id = None
-        self.pending_count = 0
+        self._clear_pending()
         state = TrackerState.REACQUIRED if reacquired else TrackerState.TRACKING
         return TrackResult(frame_index, raw_box, state, candidate.confidence, candidate.track_id, True)
 
     def update(self, candidates: list[_MOTCandidate], frame_index: int, shape: tuple[int, ...]) -> TrackResult:
+        if self.track_id is None and self.box is None:
+            return self._update_searching(candidates, frame_index, shape)
+
+        if self.lost_frames == 0:
+            stable_candidates = [
+                item
+                for item in candidates
+                if item.confidence >= self.config.min_confidence and self._plausible(item, shape)
+            ]
+            same_track = next((item for item in stable_candidates if item.track_id == self.track_id), None)
+            if same_track is not None:
+                return self._accept(same_track, frame_index, reacquired=False)
+
+        self.lost_frames += 1
+        if self.lost_frames > self.config.max_lost_frames:
+            self._clear_active()
+            return self._update_searching(candidates, frame_index, shape)
+
         eligible = [
             item
             for item in candidates
             if item.confidence >= self.config.min_confidence and self._plausible(item, shape)
         ]
-        if self.track_id is None and self.box is None:
-            if not eligible:
-                return TrackResult(frame_index, None, TrackerState.SEARCHING, detector_ran=True)
-            return self._accept(max(eligible, key=lambda item: item.confidence), frame_index, reacquired=False)
-
-        same_track = next((item for item in eligible if item.track_id == self.track_id), None)
-        if same_track is not None:
-            return self._accept(same_track, frame_index, reacquired=False)
-
-        self.lost_frames += 1
         candidates_for_reacquire = [item for item in eligible if item.confidence >= self.config.reacquire_confidence]
-        best = max(candidates_for_reacquire, key=lambda item: (box_iou(item.box, self.box), item.confidence), default=None)
-        if best is not None:
-            if best.track_id == self.pending_id:
-                self.pending_count += 1
-            else:
-                self.pending_id = best.track_id
-                self.pending_count = 1
-            if self.pending_count >= self.config.reacquire_confirm_frames:
-                return self._accept(best, frame_index, reacquired=True)
-        else:
-            self.pending_id = None
-            self.pending_count = 0
-
-        if self.lost_frames > self.config.max_lost_frames:
-            self.track_id = None
-            self.box = None
-            self.previous_box = None
-            self.pending_id = None
-            self.pending_count = 0
-            return TrackResult(frame_index, None, TrackerState.SEARCHING, detector_ran=True)
+        best = self._confirmation_candidate(candidates_for_reacquire, shape, use_active_iou=True)
+        if best is not None and self._confirm(best, shape):
+            return self._accept(best, frame_index, reacquired=True)
+        if best is None:
+            self._clear_pending()
         return TrackResult(frame_index, None, TrackerState.LOST, detector_ran=True)
 
 
@@ -453,7 +528,10 @@ def evaluate_tracking(
     lost_min_conf: float = 0.35,
     max_center_shift_ratio: float = 0.28,
     single_target: dict[str, Any] | None = None,
+    protocol: dict[str, Any] | None = None,
+    experiment_config: Path | None = None,
 ) -> dict[str, Any]:
+    started_at = utc_now()
     records = load_manifest(manifest_path)
     eligibility = {(row.sequence, row.frame_index): row.eligible for row in records if row.source == "dut_tracking"}
     per_sequence = []
@@ -568,6 +646,19 @@ def evaluate_tracking(
         },
         "aggregate": aggregate,
         "per_sequence": per_sequence,
+        "protocol": protocol,
+        "run": {
+            "status": "complete",
+            "started_at": started_at,
+            "completed_at": utc_now(),
+            "git_commit": git_commit(root),
+            "environment": environment_info(),
+            "hardware": hardware_info(),
+            "weights_sha256": sha256_file(weights),
+            "manifest_sha256": sha256_file(manifest_path),
+            "experiment_config": experiment_config.as_posix() if experiment_config is not None else None,
+            "experiment_config_sha256": sha256_file(experiment_config) if experiment_config is not None else None,
+        },
     }
     write_json(output, result)
     return result
@@ -584,9 +675,9 @@ def track_video(
     high_thresh: float,
     new_thresh: float,
     buffer: int,
-    single_target: dict[str, Any],
+    single_target: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Run the frozen OC-SORT single-target pipeline on an arbitrary video."""
+    """Run the frozen OC-SORT pipeline on an arbitrary video."""
     from ultralytics import YOLO
 
     capture = cv2.VideoCapture(str(source))
@@ -603,7 +694,9 @@ def track_video(
 
     model = YOLO(str(weights))
     tracker_yaml = _custom_tracker_config("ocsort", root / "outputs/tracker_configs", high_thresh, new_thresh, buffer)
-    manager = SingleTargetManager(SingleTargetConfig(**single_target))
+    manager = SingleTargetManager(SingleTargetConfig(**single_target)) if single_target is not None else None
+    previous_id = None
+    previous_box = None
     frames = 0
     tracked_frames = 0
     lost_frames = 0
@@ -623,7 +716,12 @@ def track_video(
                 half=True,
                 verbose=False,
             )[0]
-            prediction = manager.update(_mot_candidates(result), frames, frame.shape)
+            candidates = _mot_candidates(result)
+            if manager is not None:
+                prediction = manager.update(candidates, frames, frame.shape)
+            else:
+                prediction = _select_mot_result(candidates, previous_id, previous_box, frames)
+            previous_id, previous_box = prediction.track_id, prediction.box
             tracked_frames += int(prediction.box is not None)
             lost_frames += int(prediction.state in {TrackerState.LOST, TrackerState.SEARCHING})
             writer.write(_draw(frame.copy(), prediction, source.stem))
@@ -636,7 +734,7 @@ def track_video(
         "source": source.as_posix(),
         "output": output.as_posix(),
         "weights": weights.as_posix(),
-        "algorithm": "ocsort_single_target",
+        "algorithm": "ocsort_single_target" if manager is not None else "ocsort",
         "frames": frames,
         "source_fps": fps,
         "processing_fps": frames / elapsed if elapsed else 0.0,

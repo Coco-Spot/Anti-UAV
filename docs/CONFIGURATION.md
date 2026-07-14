@@ -48,19 +48,16 @@ anti-uav data build-manifest
 
 默认配置：`config/experiments/tracking.yaml`
 
-- `validation_sequences` 仅用于参数搜索；
-- `test_sequences` 明确列出冻结参数后的 16 个测试序列；
-- `showcase_sequences` 只控制代表性视频序列；
 - `runtime` 统一管理 `imgsz`、`device` 和 `max_frames`；
-- `mot_grid` 控制 ByteTrack、BoT-SORT、OC-SORT、TrackTrack；
-- `kcf_grid` 控制 detector-first KCF；
 - `selection_rule` 固定为 Success AUC、FPS、bad rate 的顺序；
-- `frozen_parameters` 保存验证搜索后选定的参数；
+- `protocol.version` 标识当前 benchmark；
+- `evaluation_sequences` 固定为全部 20 个 DUT Tracking 序列；
+- `showcase_sequences` 只控制代表性视频，不控制指标范围；
+- `frozen_parameters` 保存运行前固定的参数，`protocol.parameter_provenance` 记录参数来源；
+- `runtime.mot_output_mode` 正式固定为 `baseline`，OC-SORT 与其他 MOT 使用相同输出选择逻辑；
 - BoT-SORT 和 TrackTrack 的 ReID 在代码中强制关闭，以保持轻量化。
 
-缩小网格可加快初测，但正式对比必须给两个检测器使用同一网格。
-
-网格搜索完成后，将 `grid_summary.json` 中选定参数写入同一份配置。例如：
+正式运行不得依据 20 序列汇总结果继续调整参数。冻结参数统一写入同一份配置，例如：
 
 ```yaml
 frozen_parameters:
@@ -74,7 +71,9 @@ frozen_parameters:
     max_center_shift_ratio: 0.28
 ```
 
-这些值必须来自本轮验证运行；在映射为空或字段不完整时，正式测试和展示命令会快速失败。CLI 阈值参数仍可用于 smoke test，但不能代替正式冻结记录。
+冻结参数映射为空或字段不完整时，正式测试和展示命令会快速失败。CLI 阈值参数仅用于 smoke test，不能代替正式冻结记录。
+
+OC-SORT 工程线使用 `baseline`、`v1`、`v2` 递增命名。只有重大逻辑变化并完成全部 20 个序列真实评估后才能新增版本；普通参数试验仍属于当前开发过程，不创建正式版本。
 
 ## 轻量门槛
 

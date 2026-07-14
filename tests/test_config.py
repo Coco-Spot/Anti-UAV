@@ -35,18 +35,15 @@ evaluation:
 TRACKING_CONFIG = """\
 detectors: top_2_validation_pareto
 trackers: [kcf]
-validation_sequences: [video04]
-test_sequences: [video01]
+protocol:
+  version: benchmark
+  evaluation_scope: full_tracking_dataset
+  result_status: descriptive_full_dataset
+  parameter_provenance: legacy_validation_search
+  parameter_provenance_sequences: [video04]
+evaluation_sequences: [video01, video04]
 showcase_sequences: [video01]
 runtime: {imgsz: 640, device: 0, max_frames: 0}
-mot_grid:
-  track_high_thresh: [0.25]
-  new_track_thresh: [0.25]
-  track_buffer: [30]
-kcf_grid:
-  reacquire_interval: [30]
-  lost_min_conf: [0.35]
-  max_center_shift_ratio: [0.28]
 frozen_parameters: {}
 selection_rule:
   priority: [success_auc, fps, bad_rate_iou20]
@@ -70,13 +67,33 @@ def test_detection_config_requires_evaluation_budget(tmp_path: Path):
 def test_load_and_validate_tracking_config(tmp_path: Path):
     path = tmp_path / "tracking.yaml"
     path.write_text(TRACKING_CONFIG, encoding="utf-8")
-    assert validate_tracking_config(load_config(path))["test_sequences"] == ["video01"]
+    assert validate_tracking_config(load_config(path))["evaluation_sequences"] == ["video01", "video04"]
 
 
-def test_tracking_config_rejects_validation_test_overlap(tmp_path: Path):
+def test_tracking_config_rejects_legacy_split_fields_in_full_dataset_protocol(tmp_path: Path):
     path = tmp_path / "tracking.yaml"
-    path.write_text(TRACKING_CONFIG.replace("test_sequences: [video01]", "test_sequences: [video04]"), encoding="utf-8")
-    with pytest.raises(ValueError, match="overlap"):
+    path.write_text(TRACKING_CONFIG + "test_sequences: [video02]\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="must not define"):
+        validate_tracking_config(load_config(path))
+
+
+def test_tracking_config_requires_showcase_to_be_evaluated(tmp_path: Path):
+    path = tmp_path / "tracking.yaml"
+    path.write_text(TRACKING_CONFIG.replace("showcase_sequences: [video01]", "showcase_sequences: [video20]"), encoding="utf-8")
+    with pytest.raises(ValueError, match="subset of evaluation_sequences"):
+        validate_tracking_config(load_config(path))
+
+
+def test_tracking_config_requires_settings_for_single_target_mode(tmp_path: Path):
+    path = tmp_path / "tracking.yaml"
+    path.write_text(
+        TRACKING_CONFIG.replace(
+            "runtime: {imgsz: 640, device: 0, max_frames: 0}",
+            "runtime: {imgsz: 640, device: 0, max_frames: 0, mot_output_mode: single_target}",
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="single_target config is required"):
         validate_tracking_config(load_config(path))
 
 
@@ -87,4 +104,25 @@ def test_tracking_config_rejects_incomplete_frozen_parameters(tmp_path: Path):
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="fields must be"):
+        validate_tracking_config(load_config(path))
+
+
+def test_tracking_config_validates_single_target_shift_expansion(tmp_path: Path):
+    path = tmp_path / "tracking.yaml"
+    single_target = """\
+single_target:
+  min_confidence: 0.05
+  reacquire_confidence: 0.30
+  max_center_shift_ratio: 0.15
+  max_shift_expansion: 0.5
+  min_area_ratio: 0.15
+  max_area_ratio: 6.0
+  max_aspect_ratio_change: 4.0
+  reacquire_confirm_frames: 2
+  max_lost_frames: 60
+  smoothing_alpha: 0.85
+"""
+    path.write_text(TRACKING_CONFIG.replace("selection_rule:", f"{single_target}selection_rule:"), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="max_shift_expansion"):
         validate_tracking_config(load_config(path))

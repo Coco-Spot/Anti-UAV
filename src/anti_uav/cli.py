@@ -100,15 +100,20 @@ def tracking_eval_command(args) -> int:
     if args.algorithm not in config["trackers"]:
         raise ValueError(f"algorithm {args.algorithm!r} is not enabled in tracking.yaml trackers")
     runtime = config["runtime"]
-    mot_output_mode = args.mot_output_mode or runtime.get("mot_output_mode", "single_target")
-    sequence_group = getattr(args, "sequence_group", "test_sequences")
+    mot_output_mode = args.mot_output_mode or runtime.get("mot_output_mode", "baseline")
+    if mot_output_mode == "single_target" and "single_target" not in config:
+        raise ValueError("single_target mode requires a single_target config section")
+    sequence_group = getattr(args, "sequence_group", "evaluation_sequences")
+    if sequence_group == "evaluation_sequences" and sequence_group not in config:
+        sequence_group = "test_sequences"
     sequences = args.sequences if args.sequences is not None else list(config[sequence_group])
     output = args.output
     if output is None:
         if sequence_group == "showcase_sequences":
-            output = args.root / "outputs/intermediate/showcase/metrics.json"
+            version = getattr(args, "version", "baseline")
+            output = args.root / "outputs/intermediate/showcase" / args.algorithm / version / "metrics.json"
         else:
-            output = args.root / "benchmarks/latest/tracking" / f"{args.weights.stem}-{args.algorithm}-test.json"
+            output = args.root / "outputs/results/benchmark/tracking" / f"{args.weights.stem}-{args.algorithm}-test.json"
 
     parameter_names = (
         ("reacquire_interval", "lost_min_conf", "max_center_shift_ratio")
@@ -149,11 +154,9 @@ def tracking_eval_command(args) -> int:
             max_frames=int(args.max_frames if args.max_frames is not None else runtime["max_frames"]),
             imgsz=int(args.imgsz if args.imgsz is not None else runtime["imgsz"]),
             device=str(args.device if args.device is not None else runtime["device"]),
-            single_target=(
-                config.get("single_target")
-                if args.algorithm == "ocsort" and mot_output_mode == "single_target"
-                else None
-            ),
+            single_target=config.get("single_target") if mot_output_mode == "single_target" else None,
+            protocol=config.get("protocol"),
+            experiment_config=args.config,
             **resolved,
         )
     )
@@ -189,6 +192,8 @@ def verify_command(args) -> int:
 
 
 def showcase_command(args) -> int:
+    if args.output_dir is None:
+        args.output_dir = args.root / "outputs/intermediate/showcase" / args.algorithm / args.version / "raw"
     args.video_dir = args.output_dir
     return tracking_eval_command(args)
 
@@ -208,7 +213,7 @@ def video_tracking_command(args) -> int:
             high_thresh=float(frozen["high_thresh"]),
             new_thresh=float(frozen["new_thresh"]),
             buffer=int(frozen["buffer"]),
-            single_target=config["single_target"],
+            single_target=None,
         )
     )
 
@@ -258,7 +263,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=detection_eval_command)
     p = eval_sub.add_parser("tracking")
     _add_tracking_args(p)
-    p.set_defaults(sequence_group="test_sequences")
+    p.set_defaults(sequence_group="evaluation_sequences")
     p.set_defaults(func=tracking_eval_command)
     p = eval_sub.add_parser("tracking-grid")
     p.add_argument("--root", type=Path, default=ROOT)
@@ -284,7 +289,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("showcase")
     _add_tracking_args(p)
-    p.add_argument("--output-dir", type=Path, default=ROOT / "outputs/intermediate/showcase/videos")
+    p.add_argument("--output-dir", type=Path, default=None)
+    p.add_argument("--version", default="baseline")
     p.set_defaults(sequence_group="showcase_sequences")
     p.set_defaults(func=showcase_command)
 
@@ -297,9 +303,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=video_tracking_command)
 
     p = sub.add_parser("report")
-    p.add_argument("--benchmark-dir", type=Path, default=ROOT / "benchmarks/latest")
-    p.add_argument("--output-json", type=Path, default=ROOT / "benchmarks/latest/summary.json")
-    p.add_argument("--output-markdown", type=Path, default=ROOT / "outputs/benchmark_report.md")
+    p.add_argument("--benchmark-dir", type=Path, default=ROOT / "outputs/results/benchmark")
+    p.add_argument("--output-json", type=Path, default=ROOT / "outputs/results/benchmark/summary.json")
+    p.add_argument("--output-markdown", type=Path, default=ROOT / "outputs/reports/benchmark.md")
     p.set_defaults(func=report_command)
 
     p = sub.add_parser("verify")

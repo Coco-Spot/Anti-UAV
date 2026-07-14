@@ -41,14 +41,15 @@ def test_train_command_uses_yaml_and_explicit_overrides(tmp_path: Path, monkeypa
     assert captured["device"] == "0"
 
 
-def test_tracking_command_uses_test_sequences_and_frozen_parameters(tmp_path: Path, monkeypatch):
+def test_tracking_command_uses_all_evaluation_sequences_and_frozen_parameters(tmp_path: Path, monkeypatch):
     config = tmp_path / "tracking.yaml"
     config.write_text(
         "detectors: top_2_validation_pareto\ntrackers: [kcf]\n"
-        "validation_sequences: [video04]\ntest_sequences: [video01]\n"
-        "showcase_sequences: [video01]\nruntime: {imgsz: 512, device: 0, max_frames: 0}\n"
-        "mot_grid: {track_high_thresh: [0.25], new_track_thresh: [0.25], track_buffer: [30]}\n"
-        "kcf_grid: {reacquire_interval: [30], lost_min_conf: [0.35], max_center_shift_ratio: [0.28]}\n"
+        "protocol:\n  version: benchmark\n  evaluation_scope: full_tracking_dataset\n"
+        "  result_status: descriptive_full_dataset\n  parameter_provenance: legacy_validation_search\n"
+        "  parameter_provenance_sequences: [video04]\n"
+        "evaluation_sequences: [video01, video04]\nshowcase_sequences: [video01]\n"
+        "runtime: {imgsz: 512, device: 0, max_frames: 0}\n"
         "frozen_parameters:\n  kcf: {reacquire_interval: 30, lost_min_conf: 0.35, max_center_shift_ratio: 0.28}\n"
         "selection_rule:\n  priority: [success_auc, fps, bad_rate_iou20]\n  directions: [max, max, min]\n",
         encoding="utf-8",
@@ -64,6 +65,10 @@ def test_tracking_command_uses_test_sequences_and_frozen_parameters(tmp_path: Pa
         ["eval", "tracking", "--root", str(tmp_path), "--config", str(config), "--weights", "model.pt", "--algorithm", "kcf"]
     )
     assert args.func(args) == 0
-    assert captured["sequences"] == ["video01"]
+    assert captured["sequences"] == ["video01", "video04"]
     assert captured["imgsz"] == 512
     assert captured["reacquire_interval"] == 30
+    assert captured["single_target"] is None
+    assert captured["protocol"]["version"] == "benchmark"
+    assert captured["experiment_config"] == config
+    assert captured["output"] == tmp_path / "outputs/results/benchmark/tracking/model-kcf-test.json"

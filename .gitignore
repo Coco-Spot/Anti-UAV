@@ -2,7 +2,8 @@
 /data/
 /runs/
 /outputs/
-/benchmarks/latest/
+/legacy/experiments/*/benchmarks/
+/legacy/experiments/*/outputs/
 
 # Python caches and local environments
 __pycache__/

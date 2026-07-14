@@ -1,6 +1,6 @@
 # Anti-UAV 轻量无人机检测与追踪
 
-本项目研究单无人机的检测与追踪。当前重点问题是：无人机快速运动时容易产生模糊；进入建筑群、屋顶等复杂背景后，目标与背景颜色接近、对比度下降，YOLO 容易漏检。直接降低置信度又会增加窗户、建筑边缘和树枝等背景误检，传统相关滤波跟踪器也可能吸附到相似纹理并发生漂移。
+本项目研究单无人机的检测与追踪。当前重点问题是：无人机快速运动时容易产生模糊；进入建筑群、屋顶等复杂背景后，目标与背景颜色接近、对比度下降，YOLO 容易漏检。直接降低置信度又会增加窗户、建筑边缘和树枝等背景误检，局部外观跟踪也容易吸附到相似纹理并发生漂移。当前正式比较采用 YOLO 与五种追踪器的统一输出逻辑。
 
 ## 数据集与来源
 
@@ -15,7 +15,7 @@ DUT Anti-UAV 是可见光数据集，包含相互独立的检测和跟踪两部�
 | 子集 | 数据集包含的内容 | 本实验实际使用的内容 |
 | --- | --- | --- |
 | Detection | 共 10,000 张可见光图像，官方提供 train、val、test；每张图像使用人工目标框标注无人机 | 使用来源方原始 train 的 5,200 张图训练，使用原始 val 的 2,600 张图验证；未使用官方 test |
-| Tracking | 20 个 RGB 视频序列，包含短时和长时跟踪场景；每帧提供单无人机位置标注 | 使用全部 20 个序列、24,804 帧；4 个序列用于参数搜索，另外 16 个序列用于冻结参数后的测试 |
+| Tracking | 20 个 RGB 视频序列，包含短时和长时跟踪场景；每帧提供单无人机位置标注 | 使用全部 20 个序列、24,804 帧统一评估；其中 4 个序列只用于生成代表性展示视频 |
 
 本地文件与用途如下：
 
@@ -26,10 +26,7 @@ DUT Anti-UAV 是可见光数据集，包含相互独立的检测和跟踪两部�
 - `data/dut/tracking/Anti-UAV-Tracking-V0/`：20 个跟踪序列，共 24,804 张 RGB 帧；
 - `data/dut/tracking/Anti-UAV-Tracking-V0GT/`：20 个逐帧 GT 文件，标注格式为 `x y width height`。
 
-跟踪序列的实验划分：
-
-- 参数搜索：`video04`、`video11`、`video14`、`video17`；
-- 冻结后测试：`video01`、`video02`、`video03`、`video05`、`video06`、`video07`、`video08`、`video09`、`video10`、`video12`、`video13`、`video15`、`video16`、`video18`、`video19`、`video20`。
+跟踪指标统一覆盖 `video01` 至 `video20`。`video01`、`video07`、`video13`、`video18` 仅作为代表性展示视频，不从指标汇总中排除。所有追踪参数在评估前冻结，并随结果保存。
 
 检测训练只读取 Detection 子集的原始 train，验证只读取原始 val。Tracking 子集不加入检测训练，GT 只用于评价，不用于初始化、重捕获或推理回退。
 
@@ -51,19 +48,19 @@ DUT Anti-UAV 是可见光数据集，包含相互独立的检测和跟踪两部�
 
 ### 跟踪实验
 
-使用 YOLO26s seed 42 权重，在 4 个参数搜索序列上冻结参数，再在 16 个测试序列上比较 KCF、ByteTrack、BoT-SORT、OC-SORT 和 TrackTrack。
+使用 YOLO26s seed 42 权重和预先冻结的参数，在 `video01` 至 `video20` 全部序列上比较 KCF、ByteTrack、BoT-SORT、OC-SORT 和 TrackTrack。四种 MOT 统一使用 baseline 输出选择逻辑，KCF 保留 detector-first 对照实现。
 
 | 跟踪器 | Success AUC | mean IoU | bad rate@IoU 0.2 | FPS |
 | --- | ---: | ---: | ---: | ---: |
-| BoT-SORT | **0.6831** | **0.6899** | 0.0961 | 41.84 |
-| OC-SORT | 0.6801 | 0.6870 | **0.0889** | 83.30 |
-| TrackTrack | 0.6782 | 0.6846 | 0.1024 | 41.15 |
-| ByteTrack | 0.6749 | 0.6812 | 0.0977 | 81.60 |
-| KCF | 0.5948 | 0.5951 | 0.1777 | **141.31** |
+| BoT-SORT | **0.6838** | **0.6910** | 0.0804 | 40.65 |
+| TrackTrack | 0.6800 | 0.6870 | 0.0850 | 39.89 |
+| OC-SORT | 0.6779 | 0.6851 | **0.0748** | 77.49 |
+| ByteTrack | 0.6739 | 0.6806 | 0.0818 | 79.48 |
+| KCF | 0.5980 | 0.5991 | 0.1540 | **105.37** |
 
-BoT-SORT 在当前测试中取得最高 Success AUC，OC-SORT 的严重失败率更低且速度更高。KCF 速度最高，但跟踪成功率明显低于 detector-first MOT 方案。
+BoT-SORT 在当前 benchmark 中取得最高 Success AUC；综合精度、严重失败率、速度和部署复杂度，工程实现选择 OC-SORT。KCF 速度最高，但跟踪成功率明显低于 MOT 方案。
 
-CLAHE、反锐化、CSRT、困难背景样本微调和深度 ReID 尚未完成相同协议下的正式对比，因此不写入当前性能结论。
+CLAHE、反锐化、困难背景样本微调和深度 ReID 尚未完成相同协议下的正式对比，因此不写入当前性能结论。
 
 ## 使用入口
 
@@ -80,5 +77,4 @@ anti-uav train detector --candidate yolo26s --seed 42
 ```
 
 完整运行顺序见 [`docs/RUNBOOK.md`](docs/RUNBOOK.md)，评价口径见 [`docs/EVALUATION_PROTOCOL.md`](docs/EVALUATION_PROTOCOL.md)，困难场景说明见 [`docs/DIFFICULT_SCENES.md`](docs/DIFFICULT_SCENES.md)。
-
-旧流程保存在 [`legacy/`](legacy/README.md)，仅用于历史追溯，不参与 v2 实验排名。
+当前结果与输出路径见 [`docs/EXPERIMENT_RESULTS.md`](docs/EXPERIMENT_RESULTS.md)。

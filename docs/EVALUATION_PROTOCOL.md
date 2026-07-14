@@ -2,7 +2,9 @@
 
 ## 配置与公平性
 
-正式参数只维护在 `config/experiments/detection.yaml` 和 `config/experiments/tracking.yaml`。检测候选共用数据划分、输入尺寸和评价口径；追踪组合共用检测器和序列条件。验证集用于选择与搜索，测试集仅用于冻结参数后的最终评价。
+正式参数只维护在 `config/experiments/detection.yaml` 和 `config/experiments/tracking.yaml`。检测候选共用数据划分、输入尺寸和评价口径；追踪组合共用检测器和序列条件。当前追踪协议在 DUT Tracking 全部 20 个序列上统一汇总，展示序列只用于可视化，不改变指标范围。
+
+追踪参数在正式评估前冻结。当前没有独立的外部追踪验证集，因此 benchmark 定位为 DUT Tracking 全部 20 个序列上的描述性评估，不能称为独立留出测试。
 
 正式运行必须保存完整配置、数据清单与权重 SHA-256、Git 提交、环境、硬件、随机种子、原始指标、运行时间和状态。不同实验不得互相覆盖，`latest` 只能在完整验证后更新。
 
@@ -38,7 +40,7 @@
 
 每个“检测器 + 追踪器”组合至少展示：Success AUC、mean IoU、Coverage@IoU 0.5、bad rate@IoU 0.2、FPS、有效/失败序列数和状态。同时保存逐序列指标及每帧预测框、置信度和耗时。
 
-当前单目标协议不强制 MOTA、IDF1、HOTA。最佳方案严格按以下优先级选择：
+当前追踪协议不强制 MOTA、IDF1、HOTA。每个追踪器必须覆盖 `video01` 至 `video20`，并使用相同 baseline 输出逻辑；有效/失败序列数必须显式记录。最佳方案严格按以下优先级选择：
 
 1. Success AUC 更高；
 2. 相同时 FPS 更高；
@@ -48,4 +50,4 @@
 
 ## 展示视频
 
-视频只使用最终冻结的最佳组合。展示序列应覆盖成功、遮挡、快速运动和小目标场景，不能只挑简单片段。正式视频按逻辑版本写入 `outputs/final/videos/benchmark/<version>/`，用户视频写入 `outputs/final/videos/external/<version>/`，临时视频写入 `outputs/intermediate/showcase/`；编码采用 H.264/yuv420p，并标注序列、目标框、状态和必要置信信息。每段视频必须关联权重、配置、序列和指标，视频不能替代定量评价。已进入 `outputs/final/` 的历史逻辑版本不得被后续逻辑覆盖或清理。smoke test 必须使用名称包含 `smoke` 的独立临时目录；验证通过后立即删除，失败时才保留现场排错。
+视频只使用最终冻结的 OC-SORT 方案。当前版本为 `baseline`；重大优化在完成全部 20 个序列评估后依次命名为 `v1`、`v2`。展示序列应覆盖成功、遮挡、快速运动和小目标场景，不能只挑简单片段。五追踪器 benchmark 只产出全部 20 个序列的定量结果与结论，不保存展示视频；OC-SORT 视频写入 `outputs/videos/ocsort/<version>/`，临时视频写入 `outputs/intermediate/showcase/ocsort/<version>/`。编码采用 H.264/yuv420p，并标注序列、目标框、状态和必要置信信息。每段视频必须关联权重、配置、序列和指标，视频不能替代定量评价。成功运行转码并验证后必须删除可再生中间产物；失败时将日志、完整配置和必要现场保留至 `outputs/failures/`。smoke test 必须使用名称包含 `smoke` 的独立临时目录；验证通过后立即删除，失败时才保留现场排错。

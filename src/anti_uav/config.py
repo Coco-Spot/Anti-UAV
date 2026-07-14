@@ -123,34 +123,57 @@ def validate_tracking_config(config: dict[str, Any]) -> dict[str, Any]:
     unsupported = sorted(set(trackers) - TRACKERS)
     if unsupported:
         raise ValueError(f"trackers contains unsupported algorithms: {unsupported}")
-    validation = _require_string_list(config, "validation_sequences")
-    test = _require_string_list(config, "test_sequences")
     showcase = _require_string_list(config, "showcase_sequences")
-    overlap = sorted(set(validation) & set(test))
-    if overlap:
-        raise ValueError(f"validation_sequences and test_sequences overlap: {overlap}")
-    if not set(showcase) <= set(test):
-        raise ValueError("showcase_sequences must be a subset of test_sequences")
+    if "evaluation_sequences" in config:
+        evaluation = _require_string_list(config, "evaluation_sequences")
+        if "validation_sequences" in config or "test_sequences" in config:
+            raise ValueError("full-dataset protocol must not define validation_sequences or test_sequences")
+        if not set(showcase) <= set(evaluation):
+            raise ValueError("showcase_sequences must be a subset of evaluation_sequences")
+        protocol = _require_mapping(config, "protocol")
+        if not isinstance(protocol.get("version"), str) or not protocol["version"]:
+            raise ValueError("protocol.version must be a non-empty string")
+        if protocol.get("evaluation_scope") != "full_tracking_dataset":
+            raise ValueError("protocol.evaluation_scope must be 'full_tracking_dataset'")
+        if protocol.get("result_status") != "descriptive_full_dataset":
+            raise ValueError("protocol.result_status must be 'descriptive_full_dataset'")
+        if protocol.get("parameter_provenance") != "legacy_validation_search":
+            raise ValueError("protocol.parameter_provenance must be 'legacy_validation_search'")
+        provenance_sequences = _require_string_list(protocol, "parameter_provenance_sequences")
+        if not set(provenance_sequences) <= set(evaluation):
+            raise ValueError("protocol.parameter_provenance_sequences must be a subset of evaluation_sequences")
+    else:
+        # Backward-compatible validation for historical 4-validation/16-test configs.
+        validation = _require_string_list(config, "validation_sequences")
+        test = _require_string_list(config, "test_sequences")
+        overlap = sorted(set(validation) & set(test))
+        if overlap:
+            raise ValueError(f"validation_sequences and test_sequences overlap: {overlap}")
+        if not set(showcase) <= set(test):
+            raise ValueError("showcase_sequences must be a subset of test_sequences")
     runtime = _require_mapping(config, "runtime")
     if _require_positive_int(runtime, "imgsz") < 128:
         raise ValueError("runtime.imgsz must be >= 128")
     _require_positive_int(runtime, "max_frames", allow_zero=True)
     if not isinstance(runtime.get("device"), (str, int)):
         raise ValueError("runtime.device must be a string or integer")
-    if runtime.get("mot_output_mode", "single_target") not in {"baseline", "single_target"}:
+    if runtime.get("mot_output_mode", "baseline") not in {"baseline", "single_target"}:
         raise ValueError("runtime.mot_output_mode must be 'baseline' or 'single_target'")
-    _validate_grid(
-        config,
-        "mot_grid",
-        {"track_high_thresh": (0, 1), "new_track_thresh": (0, 1), "track_buffer": (1, float("inf"))},
-        integer_fields={"track_buffer"},
-    )
-    _validate_grid(
-        config,
-        "kcf_grid",
-        {"reacquire_interval": (1, float("inf")), "lost_min_conf": (0, 1), "max_center_shift_ratio": (0, 1)},
-        integer_fields={"reacquire_interval"},
-    )
+    if runtime.get("mot_output_mode", "baseline") == "single_target" and "single_target" not in config:
+        raise ValueError("single_target config is required when runtime.mot_output_mode is 'single_target'")
+    if "evaluation_sequences" not in config:
+        _validate_grid(
+            config,
+            "mot_grid",
+            {"track_high_thresh": (0, 1), "new_track_thresh": (0, 1), "track_buffer": (1, float("inf"))},
+            integer_fields={"track_buffer"},
+        )
+        _validate_grid(
+            config,
+            "kcf_grid",
+            {"reacquire_interval": (1, float("inf")), "lost_min_conf": (0, 1), "max_center_shift_ratio": (0, 1)},
+            integer_fields={"reacquire_interval"},
+        )
     frozen = _require_mapping(config, "frozen_parameters")
     unknown_frozen = sorted(set(frozen) - set(trackers))
     if unknown_frozen:
@@ -176,6 +199,7 @@ def validate_tracking_config(config: dict[str, Any]) -> dict[str, Any]:
             "min_confidence",
             "reacquire_confidence",
             "max_center_shift_ratio",
+            "max_shift_expansion",
             "min_area_ratio",
             "max_area_ratio",
             "max_aspect_ratio_change",
@@ -190,6 +214,7 @@ def validate_tracking_config(config: dict[str, Any]) -> dict[str, Any]:
         require_range(single_target, "min_area_ratio", 0, 1)
         require_range(single_target, "max_area_ratio", 1, float("inf"))
         require_range(single_target, "max_aspect_ratio_change", 1, float("inf"))
+        require_range(single_target, "max_shift_expansion", 1, float("inf"))
         _require_positive_int(single_target, "reacquire_confirm_frames")
         _require_positive_int(single_target, "max_lost_frames")
         if single_target["reacquire_confidence"] < single_target["min_confidence"]:
