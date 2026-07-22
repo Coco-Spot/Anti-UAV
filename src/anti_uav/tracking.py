@@ -1,6 +1,7 @@
 """Detector-first tracking adapters and sequence evaluation."""
 from __future__ import annotations
 
+import json
 import math
 import statistics
 import time
@@ -11,14 +12,14 @@ from typing import Any, Iterable
 import cv2
 import yaml
 
-from .detection import UltralyticsDetector
 from .manifest import load_manifest
 from .runtime import environment_info, git_commit, hardware_info, sha256_file, utc_now, write_json
 from .types import Box, Detection, TrackResult, TrackerState
 
 
 MOT_ALGORITHMS = {"bytetrack", "botsort", "ocsort", "tracktrack"}
-TRACKING_VALIDATION = {"video04", "video11", "video14", "video17"}
+BASELINE_ALGORITHMS = {"yolo_per_frame"}
+DEPLOYMENT_ALGORITHMS = {"yolo_guarded"}
 
 
 def read_ground_truth(path: Path) -> list[Box | None]:
@@ -84,35 +85,88 @@ def _choose_detection(
     return max(candidates, key=lambda detection: detection.confidence + 0.75 * box_iou(detection.box, prior))
 
 
-@dataclass(slots=True)
-class KCFConfig:
-    reacquire_interval: int = 30
-    lost_min_conf: float = 0.35
-    max_center_shift_ratio: float = 0.28
+def _kcf_default_parameters() -> dict[str, Any]:
+    params = cv2.TrackerKCF_Params()
+    return {
+        "detect_thresh": float(params.detect_thresh),
+        "sigma": float(params.sigma),
+        "lambda": float(params.lambda_),
+        "interp_factor": float(params.interp_factor),
+        "output_sigma_factor": float(params.output_sigma_factor),
+        "resize": bool(params.resize),
+        "max_patch_size": int(params.max_patch_size),
+        "split_coeff": bool(params.split_coeff),
+        "wrap_kernel": bool(params.wrap_kernel),
+        "desc_npca": int(params.desc_npca),
+        "desc_pca": int(params.desc_pca),
+        "compress_feature": bool(params.compress_feature),
+        "compressed_size": int(params.compressed_size),
+        "pca_learning_rate": float(params.pca_learning_rate),
+    }
 
 
-class DetectorFirstKCF:
-    """KCF with explicit searching/lost states and no ground-truth fallback."""
+def _assert_default_parameters(actual: dict[str, Any], expected: dict[str, Any], label: str) -> None:
+    if set(actual) != set(expected):
+        raise RuntimeError(
+            f"{label} official parameter fields changed: actual={sorted(actual)}, expected={sorted(expected)}"
+        )
+    mismatches = {
+        key: {"actual": actual[key], "expected": expected[key]}
+        for key in actual
+        if actual[key] != expected[key]
+        and not (
+            isinstance(actual[key], float)
+            and isinstance(expected[key], (int, float))
+            and math.isclose(actual[key], float(expected[key]), rel_tol=1e-6, abs_tol=1e-8)
+        )
+    }
+    if mismatches:
+        raise RuntimeError(f"{label} installed defaults do not match tracking.yaml: {mismatches}")
 
-    def __init__(self, detector: UltralyticsDetector, config: KCFConfig):
+
+def _official_tracker_config(algorithm: str, expected: dict[str, Any]) -> tuple[Path, dict[str, Any]]:
+    import ultralytics
+
+    if ultralytics.__version__ != str(expected["version"]):
+        raise RuntimeError(
+            f"Ultralytics version mismatch: installed={ultralytics.__version__}, expected={expected['version']}"
+        )
+    source = Path(ultralytics.__file__).parent / "cfg/trackers" / str(expected["config"])
+    actual = yaml.safe_load(source.read_text(encoding="utf-8"))
+    if not isinstance(actual, dict):
+        raise RuntimeError(f"Invalid official tracker config: {source}")
+    _assert_default_parameters(actual, expected["parameters"], f"Ultralytics {algorithm}")
+    return source, actual
+
+
+class OfficialKCF:
+    """OpenCV default KCF initialized by YOLO once, without detector-based reacquisition."""
+
+    def __init__(self, detector: Any, expected: dict[str, Any]):
+        if cv2.__version__ != str(expected["version"]):
+            raise RuntimeError(
+                f"OpenCV version mismatch: installed={cv2.__version__}, expected={expected['version']}"
+            )
+        _assert_default_parameters(_kcf_default_parameters(), expected["parameters"], "OpenCV KCF")
         self.detector = detector
-        self.config = config
         self.state = TrackerState.SEARCHING
         self.cv_tracker = None
         self.box: Box | None = None
         self.frame_index = -1
+        self.failed = False
 
     def reset(self) -> None:
         self.state = TrackerState.SEARCHING
         self.cv_tracker = None
         self.box = None
         self.frame_index = -1
+        self.failed = False
 
-    def _start(self, frame: Any, detection: Detection, reacquired: bool) -> TrackResult:
+    def _start(self, frame: Any, detection: Detection) -> TrackResult:
         self.cv_tracker = _tracker("kcf")
         self.cv_tracker.init(frame, tuple(int(round(value)) for value in detection.box))
         self.box = detection.box
-        self.state = TrackerState.REACQUIRED if reacquired else TrackerState.TRACKING
+        self.state = TrackerState.TRACKING
         return TrackResult(
             self.frame_index, self.box, self.state, detection.confidence, detector_ran=True
         )
@@ -121,71 +175,67 @@ class DetectorFirstKCF:
         self.frame_index += 1
         detections = detections if detections is not None else self.detector.predict(frame)
         selected = _choose_detection(detections)
-        if selected is None or selected.confidence < self.config.lost_min_conf:
+        if selected is None:
             self.state = TrackerState.SEARCHING
             return TrackResult(self.frame_index, None, self.state, detector_ran=True)
-        return self._start(frame, selected, reacquired=False)
+        return self._start(frame, selected)
 
-    def update(self, frame: Any, detections: list[Detection] | None = None) -> TrackResult:
+    def update(self, frame: Any) -> TrackResult:
+        if self.failed:
+            self.frame_index += 1
+            return TrackResult(self.frame_index, None, TrackerState.LOST)
+        if self.cv_tracker is None:
+            return self.initialize(frame)
         self.frame_index += 1
-        if self.state in {TrackerState.SEARCHING, TrackerState.LOST} or self.cv_tracker is None:
-            detections = detections if detections is not None else self.detector.predict(frame)
-            selected = _choose_detection(
-                detections,
-                self.box,
-                frame_shape=frame.shape,
-                max_center_shift_ratio=self.config.max_center_shift_ratio,
-            )
-            if selected is None or selected.confidence < self.config.lost_min_conf:
-                self.state = TrackerState.SEARCHING if self.box is None else TrackerState.LOST
-                return TrackResult(self.frame_index, None, self.state, detector_ran=True)
-            return self._start(frame, selected, reacquired=self.box is not None)
-
         ok, updated = self.cv_tracker.update(frame)
-        if ok:
-            self.box = tuple(float(value) for value in updated)
-        periodic = self.config.reacquire_interval > 0 and self.frame_index % self.config.reacquire_interval == 0
-        if ok and not periodic:
-            self.state = TrackerState.TRACKING
-            return TrackResult(self.frame_index, self.box, self.state)
-
-        detections = detections if detections is not None else self.detector.predict(frame)
-        selected = _choose_detection(
-            detections,
-            self.box if ok else None,
-            frame_shape=frame.shape,
-            max_center_shift_ratio=self.config.max_center_shift_ratio,
-        )
-        if selected is None or selected.confidence < self.config.lost_min_conf:
-            if ok:
-                self.state = TrackerState.TRACKING
-                return TrackResult(self.frame_index, self.box, self.state, detector_ran=True)
+        if not ok:
+            self.failed = True
             self.state = TrackerState.LOST
             self.cv_tracker = None
-            return TrackResult(self.frame_index, None, self.state, detector_ran=True)
-        return self._start(frame, selected, reacquired=True)
+            return TrackResult(self.frame_index, None, self.state)
+        self.box = tuple(float(value) for value in updated)
+        self.state = TrackerState.TRACKING
+        return TrackResult(self.frame_index, self.box, self.state)
 
 
-def _custom_tracker_config(
-    algorithm: str, output_dir: Path, high_thresh: float, new_thresh: float, buffer: int
-) -> Path:
-    import ultralytics
+class _CommonTrackingDetector:
+    """YOLO inference shared by KCF, using the same arguments as MOT tracking."""
 
-    source = Path(ultralytics.__file__).parent / "cfg/trackers" / f"{algorithm}.yaml"
-    config = yaml.safe_load(source.read_text(encoding="utf-8"))
-    config["track_high_thresh"] = high_thresh
-    config["new_track_thresh"] = new_thresh
-    config["track_buffer"] = buffer
-    if "with_reid" in config:
-        config["with_reid"] = False
-    output_dir.mkdir(parents=True, exist_ok=True)
-    target = output_dir / f"{algorithm}-h{high_thresh}-n{new_thresh}-b{buffer}.yaml"
-    target.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
-    return target
+    def __init__(self, weights: Path, *, imgsz: int, conf: float, device: str):
+        from ultralytics import YOLO
+
+        self.model = YOLO(str(weights))
+        self.imgsz = imgsz
+        self.conf = conf
+        self.device = device
+
+    def predict(self, frame: Any) -> list[Detection]:
+        result = self.model.predict(
+            frame,
+            imgsz=self.imgsz,
+            conf=self.conf,
+            device=self.device,
+            verbose=False,
+        )[0]
+        detections = []
+        if result.boxes is None:
+            return detections
+        for item in result.boxes:
+            x1, y1, x2, y2 = (float(value) for value in item.xyxy[0].tolist())
+            detections.append(
+                Detection(
+                    box=(x1, y1, x2 - x1, y2 - y1),
+                    confidence=float(item.conf[0]),
+                    class_id=int(item.cls[0]),
+                )
+            )
+        return detections
 
 
 @dataclass(frozen=True, slots=True)
 class SingleTargetConfig:
+    """Legacy research parameters; never used by the official-default protocol."""
+
     min_confidence: float = 0.20
     reacquire_confidence: float = 0.35
     max_center_shift_ratio: float = 0.08
@@ -213,7 +263,142 @@ def _smooth_box(previous: Box, current: Box, alpha: float) -> Box:
     return tuple(alpha * now + (1.0 - alpha) * old for old, now in zip(previous, current, strict=True))  # type: ignore[return-value]
 
 
+@dataclass(frozen=True, slots=True)
+class GuardedYOLOConfig:
+    acquisition_confidence: float
+    tracking_confidence: float
+    reacquisition_confidence: float
+    confirmation_frames: int
+    edge_margin_ratio: float
+    edge_acquisition_confidence: float
+    edge_confirmation_frames: int
+    max_center_shift_ratio: float
+    min_area_ratio: float
+    max_area_ratio: float
+    max_aspect_ratio_change: float
+    max_lost_frames: int
+
+
+class GuardedYOLOManager:
+    """Conservative state manager for per-frame YOLO deployment output."""
+
+    def __init__(self, config: GuardedYOLOConfig) -> None:
+        self.config = config
+        self.box: Box | None = None
+        self.pending_box: Box | None = None
+        self.pending_count = 0
+        self.lost_frames = 0
+        self.ever_acquired = False
+
+    def _is_edge_box(self, box: Box, shape: tuple[int, ...]) -> bool:
+        height, width = shape[:2]
+        margin_x = width * self.config.edge_margin_ratio
+        margin_y = height * self.config.edge_margin_ratio
+        x, y, box_width, box_height = box
+        return (
+            x <= margin_x
+            or y <= margin_y
+            or x + box_width >= width - margin_x
+            or y + box_height >= height - margin_y
+        )
+
+    def _plausible(self, box: Box, reference: Box, shape: tuple[int, ...]) -> bool:
+        height, width = shape[:2]
+        diagonal = math.hypot(height, width)
+        center = _box_center(box)
+        old_center = _box_center(reference)
+        center_shift = math.hypot(center[0] - old_center[0], center[1] - old_center[1])
+        old_area = reference[2] * reference[3]
+        area = box[2] * box[3]
+        area_ratio = area / old_area if old_area > 0 else 0.0
+        old_aspect = reference[2] / reference[3] if reference[3] > 0 else 0.0
+        aspect = box[2] / box[3] if box[3] > 0 else 0.0
+        aspect_change = (
+            max(old_aspect / aspect, aspect / old_aspect)
+            if old_aspect > 0 and aspect > 0
+            else float("inf")
+        )
+        return (
+            center_shift <= self.config.max_center_shift_ratio * diagonal
+            and self.config.min_area_ratio <= area_ratio <= self.config.max_area_ratio
+            and aspect_change <= self.config.max_aspect_ratio_change
+        )
+
+    def _clear_pending(self) -> None:
+        self.pending_box = None
+        self.pending_count = 0
+
+    def _accept(self, detection: Detection, frame_index: int, *, reacquired: bool) -> TrackResult:
+        self.box = detection.box
+        self.lost_frames = 0
+        self.ever_acquired = True
+        self._clear_pending()
+        state = TrackerState.REACQUIRED if reacquired else TrackerState.TRACKING
+        return TrackResult(frame_index, detection.box, state, detection.confidence, detector_ran=True)
+
+    def _acquire(
+        self, detections: list[Detection], frame_index: int, shape: tuple[int, ...]
+    ) -> TrackResult:
+        confidence = (
+            self.config.reacquisition_confidence
+            if self.ever_acquired
+            else self.config.acquisition_confidence
+        )
+        candidates = [item for item in detections if item.confidence >= confidence]
+        if self.pending_box is not None:
+            continuing = [
+                item for item in candidates if self._plausible(item.box, self.pending_box, shape)
+            ]
+        else:
+            continuing = []
+        candidate = max(continuing or candidates, key=lambda item: item.confidence, default=None)
+        if candidate is None:
+            self._clear_pending()
+            state = TrackerState.LOST if self.ever_acquired else TrackerState.SEARCHING
+            return TrackResult(frame_index, None, state, detector_ran=True)
+        edge = self._is_edge_box(candidate.box, shape)
+        if edge and candidate.confidence < self.config.edge_acquisition_confidence:
+            self._clear_pending()
+            state = TrackerState.LOST if self.ever_acquired else TrackerState.SEARCHING
+            return TrackResult(frame_index, None, state, detector_ran=True)
+        if self.pending_box is not None and self._plausible(candidate.box, self.pending_box, shape):
+            self.pending_count += 1
+        else:
+            self.pending_count = 1
+        self.pending_box = candidate.box
+        required = self.config.edge_confirmation_frames if edge else self.config.confirmation_frames
+        if self.pending_count < required:
+            state = TrackerState.LOST if self.ever_acquired else TrackerState.SEARCHING
+            return TrackResult(frame_index, None, state, detector_ran=True)
+        return self._accept(candidate, frame_index, reacquired=self.ever_acquired)
+
+    def update(
+        self, detections: list[Detection], frame_index: int, shape: tuple[int, ...]
+    ) -> TrackResult:
+        if self.box is None:
+            return self._acquire(detections, frame_index, shape)
+        candidates = [
+            item
+            for item in detections
+            if item.confidence >= self.config.tracking_confidence
+            and self._plausible(item.box, self.box, shape)
+        ]
+        if candidates:
+            selected = max(
+                candidates,
+                key=lambda item: (box_iou(item.box, self.box), item.confidence),
+            )
+            return self._accept(selected, frame_index, reacquired=self.lost_frames > 0)
+        self.lost_frames += 1
+        if self.lost_frames > self.config.max_lost_frames:
+            self.box = None
+            self._clear_pending()
+        return TrackResult(frame_index, None, TrackerState.LOST, detector_ran=True)
+
+
 class SingleTargetManager:
+    """Legacy experimental adapter retained outside every formal CLI path."""
+
     """Convert MOT candidates into one conservative, temporally stable target."""
 
     def __init__(self, config: SingleTargetConfig) -> None:
@@ -386,18 +571,15 @@ def _mot_candidates(result: Any) -> list[_MOTCandidate]:
     return candidates
 
 
-def _select_mot_result(
-    candidates: list[_MOTCandidate], previous_id: int | None, previous_box: Box | None, frame_index: int
+def _select_official_mot_output(
+    candidates: list[_MOTCandidate], previous_id: int | None, acquired: bool, frame_index: int
 ) -> TrackResult:
+    """Map official multi-object output to one SOT box without extra association logic."""
     if not candidates:
-        return TrackResult(frame_index, None, TrackerState.LOST if previous_box else TrackerState.SEARCHING, detector_ran=True)
-    ranked = []
-    for item in candidates:
-        same_id = 1.0 if previous_id is not None and item.track_id == previous_id else 0.0
-        continuity = box_iou(item.box, previous_box) if previous_box is not None else 0.0
-        ranked.append((same_id * 2 + continuity + item.confidence, item))
-    selected = max(ranked, key=lambda row: row[0])[1]
-    reacquired = previous_box is not None and previous_id is not None and selected.track_id != previous_id
+        state = TrackerState.LOST if acquired else TrackerState.SEARCHING
+        return TrackResult(frame_index, None, state, detector_ran=True)
+    selected = max(candidates, key=lambda item: (item.confidence, -item.track_id))
+    reacquired = acquired and previous_id is not None and selected.track_id != previous_id
     return TrackResult(
         frame_index,
         selected.box,
@@ -406,6 +588,37 @@ def _select_mot_result(
         selected.track_id,
         detector_ran=True,
     )
+
+
+def _select_per_frame_detection(result: Any, frame_index: int) -> TrackResult:
+    """Select one YOLO box without using any state from adjacent frames."""
+    if result.boxes is None or len(result.boxes) == 0:
+        return TrackResult(frame_index, None, TrackerState.SEARCHING, detector_ran=True)
+    selected = max(result.boxes, key=lambda item: float(item.conf[0]))
+    x1, y1, x2, y2 = (float(value) for value in selected.xyxy[0].tolist())
+    return TrackResult(
+        frame_index,
+        (x1, y1, x2 - x1, y2 - y1),
+        TrackerState.TRACKING,
+        float(selected.conf[0]),
+        detector_ran=True,
+    )
+
+
+def _detections_from_result(result: Any) -> list[Detection]:
+    if result.boxes is None or len(result.boxes) == 0:
+        return []
+    detections = []
+    for item in result.boxes:
+        x1, y1, x2, y2 = (float(value) for value in item.xyxy[0].tolist())
+        detections.append(
+            Detection(
+                box=(x1, y1, x2 - x1, y2 - y1),
+                confidence=float(item.conf[0]),
+                class_id=int(item.cls[0]),
+            )
+        )
+    return detections
 
 
 def _draw(frame: Any, prediction: TrackResult, sequence: str) -> Any:
@@ -418,6 +631,88 @@ def _draw(frame: Any, prediction: TrackResult, sequence: str) -> Any:
     else:
         cv2.putText(frame, label, (18, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
     return frame
+
+
+def render_saved_tracking_videos(
+    root: Path,
+    *,
+    result_path: Path,
+    sequences: list[str],
+    output_dir: Path,
+) -> list[dict[str, Any]]:
+    """Render selected videos from saved per-frame predictions without rerunning inference."""
+    result = json.loads(result_path.read_text(encoding="utf-8"))
+    algorithm = result.get("algorithm")
+    if not isinstance(algorithm, str) or not algorithm:
+        raise ValueError(f"Tracking result does not contain an algorithm: {result_path}")
+    rows = {
+        row.get("sequence"): row
+        for row in result.get("per_sequence") or []
+        if isinstance(row, dict) and isinstance(row.get("sequence"), str)
+    }
+    missing = [sequence for sequence in sequences if sequence not in rows]
+    if missing:
+        raise ValueError(f"Saved tracking result is missing selected sequences: {missing}")
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    rendered_videos = []
+    for sequence in sequences:
+        frame_paths = sorted(
+            (root / "data/dut/tracking/Anti-UAV-Tracking-V0" / sequence).glob("*.jpg")
+        )
+        saved_frames = rows[sequence].get("frames") or []
+        if len(frame_paths) != len(saved_frames):
+            raise ValueError(
+                f"Saved frame count mismatch for {sequence}: "
+                f"images={len(frame_paths)}, predictions={len(saved_frames)}"
+            )
+        first = cv2.imread(str(frame_paths[0])) if frame_paths else None
+        if first is None:
+            raise ValueError(f"Cannot read tracking frames for {sequence}")
+        height, width = first.shape[:2]
+        if width > 960:
+            height = int(round(height * 960 / width))
+            width = 960
+        video_path = output_dir / f"{algorithm}_{sequence}.mp4"
+        writer = cv2.VideoWriter(
+            str(video_path), cv2.VideoWriter_fourcc(*"mp4v"), 25.0, (width, height)
+        )
+        if not writer.isOpened():
+            raise RuntimeError(f"Cannot open showcase video writer: {video_path}")
+        try:
+            for index, (frame_path, saved) in enumerate(zip(frame_paths, saved_frames, strict=True)):
+                if int(saved.get("frame_index", -1)) != index:
+                    raise ValueError(
+                        f"Saved frame index mismatch for {sequence}: "
+                        f"expected={index}, found={saved.get('frame_index')}"
+                    )
+                frame = cv2.imread(str(frame_path))
+                if frame is None:
+                    raise ValueError(f"Cannot read tracking frame: {frame_path}")
+                raw_box = saved.get("box")
+                box = tuple(float(value) for value in raw_box) if raw_box is not None else None
+                prediction = TrackResult(
+                    frame_index=index,
+                    box=box,
+                    state=TrackerState(str(saved.get("state"))),
+                    confidence=float(saved.get("confidence", 0.0)),
+                    track_id=saved.get("track_id"),
+                    detector_ran=bool(saved.get("detector_ran", False)),
+                )
+                rendered = _draw(frame, prediction, sequence)
+                if rendered.shape[1] != width:
+                    rendered = cv2.resize(rendered, (width, height), interpolation=cv2.INTER_AREA)
+                writer.write(rendered)
+        finally:
+            writer.release()
+        rendered_videos.append(
+            {
+                "sequence": sequence,
+                "path": video_path.as_posix(),
+                "frames": len(saved_frames),
+            }
+        )
+    return rendered_videos
 
 
 def _sequence_metrics(
@@ -521,13 +816,9 @@ def evaluate_tracking(
     max_frames: int = 0,
     imgsz: int = 640,
     device: str = "0",
-    high_thresh: float = 0.25,
-    new_thresh: float = 0.25,
-    buffer: int = 30,
-    reacquire_interval: int = 30,
-    lost_min_conf: float = 0.35,
-    max_center_shift_ratio: float = 0.28,
-    single_target: dict[str, Any] | None = None,
+    detection_confidence: float = 0.10,
+    official_defaults: dict[str, Any] | None = None,
+    baseline: dict[str, Any] | None = None,
     protocol: dict[str, Any] | None = None,
     experiment_config: Path | None = None,
 ) -> dict[str, Any]:
@@ -535,17 +826,60 @@ def evaluate_tracking(
     records = load_manifest(manifest_path)
     eligibility = {(row.sequence, row.frame_index): row.eligible for row in records if row.source == "dut_tracking"}
     per_sequence = []
+    resolved_algorithm_config: dict[str, Any]
+    if algorithm == "kcf":
+        if official_defaults is None:
+            raise ValueError("KCF requires implementation_defaults.kcf")
+        resolved_algorithm_config = official_defaults
+    elif algorithm in MOT_ALGORITHMS:
+        if official_defaults is None:
+            raise ValueError(f"{algorithm} requires its implementation_defaults entry")
+        tracker_yaml, tracker_parameters = _official_tracker_config(algorithm, official_defaults)
+        resolved_algorithm_config = {
+            **official_defaults,
+            "parameters": tracker_parameters,
+            "config_sha256": sha256_file(tracker_yaml),
+        }
+    elif algorithm in DEPLOYMENT_ALGORITHMS:
+        if baseline is None:
+            raise ValueError(f"{algorithm} requires its deployment configuration")
+        resolved_algorithm_config = baseline
+    else:
+        resolved_algorithm_config = baseline or {}
     for sequence in sequences:
         seq_dir = root / "data/dut/tracking/Anti-UAV-Tracking-V0" / sequence
         gt_path = root / "data/dut/tracking/Anti-UAV-Tracking-V0GT" / f"{sequence}_gt.txt"
+        if not seq_dir.is_dir():
+            raise FileNotFoundError(f"Missing tracking sequence directory: {seq_dir}")
+        if not gt_path.is_file():
+            raise FileNotFoundError(f"Missing tracking ground truth: {gt_path}")
         frame_paths = sorted(seq_dir.glob("*.jpg"))
+        if not frame_paths:
+            raise ValueError(f"Tracking sequence contains no JPG frames: {seq_dir}")
         ground_truth = read_ground_truth(gt_path)
+        if len(ground_truth) != len(frame_paths):
+            raise ValueError(
+                f"Frame/GT length mismatch for {sequence}: frames={len(frame_paths)}, gt={len(ground_truth)}"
+            )
+        manifest_indices = {
+            row.frame_index
+            for row in records
+            if row.source == "dut_tracking" and row.sequence == sequence
+        }
+        expected_indices = set(range(len(frame_paths)))
+        if manifest_indices != expected_indices:
+            raise ValueError(
+                f"Manifest coverage mismatch for {sequence}: "
+                f"records={len(manifest_indices)}, frames={len(frame_paths)}"
+            )
         if max_frames > 0:
             frame_paths = frame_paths[:max_frames]
             ground_truth = ground_truth[:max_frames]
         writer = None
         if video_dir is not None:
             first = cv2.imread(str(frame_paths[0]))
+            if first is None:
+                raise ValueError(f"Cannot read tracking frame: {frame_paths[0]}")
             height, width = first.shape[:2]
             if width > 960:
                 height = int(round(height * 960 / width))
@@ -553,60 +887,68 @@ def evaluate_tracking(
             video_dir.mkdir(parents=True, exist_ok=True)
             video_path = video_dir / f"{algorithm}_{sequence}.mp4"
             writer = cv2.VideoWriter(str(video_path), cv2.VideoWriter_fourcc(*"mp4v"), 25.0, (width, height))
+            if not writer.isOpened():
+                raise RuntimeError(f"Cannot open showcase video writer: {video_path}")
 
         predictions: list[TrackResult] = []
         frame_times: list[float] = []
         if algorithm == "kcf":
-            detector = UltralyticsDetector(weights, imgsz=imgsz, conf=0.05, device=device, half=True)
-            tracker = DetectorFirstKCF(
-                detector,
-                KCFConfig(
-                    reacquire_interval=reacquire_interval,
-                    lost_min_conf=lost_min_conf,
-                    max_center_shift_ratio=max_center_shift_ratio,
-                ),
+            detector = _CommonTrackingDetector(
+                weights, imgsz=imgsz, conf=detection_confidence, device=device
             )
-        elif algorithm in MOT_ALGORITHMS:
+            tracker = OfficialKCF(detector, official_defaults)
+        elif algorithm in BASELINE_ALGORITHMS | MOT_ALGORITHMS | DEPLOYMENT_ALGORITHMS:
             from ultralytics import YOLO
 
             model = YOLO(str(weights))
-            tracker_yaml = _custom_tracker_config(
-                algorithm, root / "outputs/tracker_configs", high_thresh, new_thresh, buffer
-            )
-            target_manager = (
-                SingleTargetManager(SingleTargetConfig(**single_target))
-                if algorithm == "ocsort" and single_target is not None
-                else None
-            )
-            previous_id = None
-            previous_box = None
+            if algorithm in MOT_ALGORITHMS:
+                previous_id = None
+                acquired = False
+            elif algorithm == "yolo_guarded":
+                guard = GuardedYOLOManager(GuardedYOLOConfig(**baseline["parameters"]))
         else:
             raise ValueError(f"Unsupported tracker: {algorithm}")
 
         for index, frame_path in enumerate(frame_paths):
             frame = cv2.imread(str(frame_path))
             if frame is None:
-                continue
+                raise ValueError(f"Cannot read tracking frame: {frame_path}")
             start = time.perf_counter()
             if algorithm == "kcf":
                 prediction = tracker.initialize(frame) if index == 0 else tracker.update(frame)
+            elif algorithm in BASELINE_ALGORITHMS:
+                result = model.predict(
+                    frame,
+                    imgsz=imgsz,
+                    conf=detection_confidence,
+                    device=device,
+                    verbose=False,
+                )[0]
+                prediction = _select_per_frame_detection(result, index)
+            elif algorithm == "yolo_guarded":
+                result = model.predict(
+                    frame,
+                    imgsz=imgsz,
+                    conf=detection_confidence,
+                    device=device,
+                    verbose=False,
+                )[0]
+                prediction = guard.update(_detections_from_result(result), index, frame.shape)
             else:
                 result = model.track(
                     frame,
                     persist=True,
                     tracker=str(tracker_yaml),
                     imgsz=imgsz,
-                    conf=0.05,
+                    conf=detection_confidence,
                     device=device,
-                    half=True,
                     verbose=False,
                 )[0]
                 candidates = _mot_candidates(result)
-                if target_manager is not None:
-                    prediction = target_manager.update(candidates, index, frame.shape)
-                else:
-                    prediction = _select_mot_result(candidates, previous_id, previous_box, index)
-                previous_id, previous_box = prediction.track_id, prediction.box
+                prediction = _select_official_mot_output(candidates, previous_id, acquired, index)
+                if prediction.track_id is not None:
+                    previous_id = prediction.track_id
+                    acquired = True
             frame_times.append((time.perf_counter() - start) * 1000)
             predictions.append(prediction)
             if writer is not None:
@@ -631,19 +973,18 @@ def evaluate_tracking(
         "latency_p95_ms",
     ]
     aggregate = {key: statistics.mean(float(row[key]) for row in per_sequence) for key in numeric_keys}
+    resolved_config: dict[str, Any] = {
+        "imgsz": imgsz,
+        "device": device,
+        "max_frames": max_frames,
+        "detection_confidence": detection_confidence,
+    }
+    resolved_config["algorithm_defaults"] = resolved_algorithm_config
     result = {
         "weights": weights.as_posix(),
         "algorithm": algorithm,
         "sequences": sequences,
-        "config": {
-            "high_thresh": high_thresh,
-            "new_thresh": new_thresh,
-            "buffer": buffer,
-            "reacquire_interval": reacquire_interval,
-            "lost_min_conf": lost_min_conf,
-            "max_center_shift_ratio": max_center_shift_ratio,
-            "single_target": single_target,
-        },
+        "config": resolved_config,
         "aggregate": aggregate,
         "per_sequence": per_sequence,
         "protocol": protocol,
@@ -672,12 +1013,10 @@ def track_video(
     weights: Path,
     imgsz: int,
     device: str,
-    high_thresh: float,
-    new_thresh: float,
-    buffer: int,
-    single_target: dict[str, Any] | None = None,
+    detection_confidence: float,
+    official_defaults: dict[str, Any],
 ) -> dict[str, Any]:
-    """Run the frozen OC-SORT pipeline on an arbitrary video."""
+    """Run the official-default OC-SORT pipeline on an arbitrary video."""
     from ultralytics import YOLO
 
     capture = cv2.VideoCapture(str(source))
@@ -693,10 +1032,9 @@ def track_video(
         raise RuntimeError(f"Cannot open video writer: {output}")
 
     model = YOLO(str(weights))
-    tracker_yaml = _custom_tracker_config("ocsort", root / "outputs/tracker_configs", high_thresh, new_thresh, buffer)
-    manager = SingleTargetManager(SingleTargetConfig(**single_target)) if single_target is not None else None
+    tracker_yaml, tracker_parameters = _official_tracker_config("ocsort", official_defaults)
     previous_id = None
-    previous_box = None
+    acquired = False
     frames = 0
     tracked_frames = 0
     lost_frames = 0
@@ -711,17 +1049,15 @@ def track_video(
                 persist=True,
                 tracker=str(tracker_yaml),
                 imgsz=imgsz,
-                conf=0.05,
+                conf=detection_confidence,
                 device=device,
-                half=True,
                 verbose=False,
             )[0]
             candidates = _mot_candidates(result)
-            if manager is not None:
-                prediction = manager.update(candidates, frames, frame.shape)
-            else:
-                prediction = _select_mot_result(candidates, previous_id, previous_box, frames)
-            previous_id, previous_box = prediction.track_id, prediction.box
+            prediction = _select_official_mot_output(candidates, previous_id, acquired, frames)
+            if prediction.track_id is not None:
+                previous_id = prediction.track_id
+                acquired = True
             tracked_frames += int(prediction.box is not None)
             lost_frames += int(prediction.state in {TrackerState.LOST, TrackerState.SEARCHING})
             writer.write(_draw(frame.copy(), prediction, source.stem))
@@ -734,7 +1070,7 @@ def track_video(
         "source": source.as_posix(),
         "output": output.as_posix(),
         "weights": weights.as_posix(),
-        "algorithm": "ocsort_single_target" if manager is not None else "ocsort",
+        "algorithm": "ocsort",
         "frames": frames,
         "source_fps": fps,
         "processing_fps": frames / elapsed if elapsed else 0.0,
@@ -743,9 +1079,7 @@ def track_video(
         "config": {
             "imgsz": imgsz,
             "device": device,
-            "high_thresh": high_thresh,
-            "new_thresh": new_thresh,
-            "buffer": buffer,
-            "single_target": single_target,
+            "detection_confidence": detection_confidence,
+            "algorithm_defaults": {**official_defaults, "parameters": tracker_parameters},
         },
     }

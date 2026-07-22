@@ -48,32 +48,48 @@ anti-uav data build-manifest
 
 默认配置：`config/experiments/tracking.yaml`
 
-- `runtime` 统一管理 `imgsz`、`device` 和 `max_frames`；
-- `selection_rule` 固定为 Success AUC、FPS、bad rate 的顺序；
-- `protocol.version` 标识当前 benchmark；
-- `evaluation_sequences` 固定为全部 20 个 DUT Tracking 序列；
-- `showcase_sequences` 只控制代表性视频，不控制指标范围；
-- `frozen_parameters` 保存运行前固定的参数，`protocol.parameter_provenance` 记录参数来源；
-- `runtime.mot_output_mode` 正式固定为 `baseline`，OC-SORT 与其他 MOT 使用相同输出选择逻辑；
-- BoT-SORT 和 TrackTrack 的 ReID 在代码中强制关闭，以保持轻量化。
+正式输出固定采用 `outputs/results/benchmark/tracking/<algorithm>/<protocol>/metrics.json`；工程版本采用 `outputs/results/engineering/tracking/<algorithm>/<version>/`。旧扁平结果只能位于根目录 `legacy/`，不得重新写回当前结果目录。
 
-正式运行不得依据 20 序列汇总结果继续调整参数。冻结参数统一写入同一份配置，例如：
+成品视频目录 `outputs/videos/<algorithm>/<version>/` 只保存 MP4 和一个汇总20序列整体表现的 `README.md`。机器指标、逐帧结果、配置与 provenance 只能放在对应结果目录，且结果目录必须包含整体说明文档。
+
+- `runtime` 统一管理 `imgsz`、`device`、`max_frames` 和六种方法共用的 `detection_confidence=0.10`；
+- `baselines.yolo_per_frame` 固定无时序关联、每帧最高置信框和参数来源；
+- `selection_rule` 固定为 Success AUC、FPS、bad rate 的顺序；
+- `protocol.version=official-defaults-v1` 标识当前正式协议；
+- `evaluation_sequences` 固定为全部 20 个 DUT Tracking 序列；
+- `implementation_defaults` 完整记录 OpenCV 4.13.0 与 Ultralytics 8.4.86 的默认参数；
+- MOT 官方输出含多个轨迹时，单目标评估适配器只取当帧最高置信轨迹，不加入跨帧连续性评分、锁定、平滑或项目自定义重捕获；
+- 运行时直接读取第三方官方配置并逐字段校验，版本或参数不一致即失败；
+- `showcase_selection` 固定从最佳追踪器选择第 1、7、14、20 名序列；
+- `yolo_version_showcase_selection` 固定从原始 `yolo_per_frame` baseline 选择第 1、7、14、20 名，所有优化版本沿用；
+- ReID、GMC、阈值和关联权重保持各官方 YAML 默认值，项目代码不得覆盖。
+
+正式追踪固定使用配置中记录并校验哈希的 YOLO26s 权重。CLI 只接受该权重、算法和产物路径，序列、输入尺寸、检测阈值、设备及完整帧数均从 `tracking.yaml` 解析。MOT 追踪器直接使用官方 YAML，例如 ByteTrack：
 
 ```yaml
-frozen_parameters:
-  tracktrack:
-    high_thresh: 0.25
-    new_thresh: 0.25
-    buffer: 30
-  kcf:
-    reacquire_interval: 30
-    lost_min_conf: 0.35
-    max_center_shift_ratio: 0.28
+implementation_defaults:
+  bytetrack:
+    library: ultralytics
+    version: 8.4.86
+    config: bytetrack.yaml
+    parameters:
+      track_high_thresh: 0.25
+      track_low_thresh: 0.1
+      new_track_thresh: 0.25
+      track_buffer: 30
 ```
 
-冻结参数映射为空或字段不完整时，正式测试和展示命令会快速失败。CLI 阈值参数仅用于 smoke test，不能代替正式冻结记录。
+KCF 使用 OpenCV `TrackerKCF_Params()` 默认值。YOLO 只负责首次发现并初始化目标；初始化后只调用 KCF `update()`，失败后输出 `LOST`，不周期检测、不重捕获。无追踪基线定义为：
 
-OC-SORT 工程线使用 `baseline`、`v1`、`v2` 递增命名。只有重大逻辑变化并完成全部 20 个序列真实评估后才能新增版本；普通参数试验仍属于当前开发过程，不创建正式版本。
+```yaml
+baselines:
+  yolo_per_frame:
+    temporal_association: false
+    selection: highest_confidence
+    parameter_provenance: fixed_common_detection_protocol
+```
+
+历史 `validation_sequences`、`mot_grid`、`kcf_grid`、`frozen_parameters` 和固定 `showcase_sequences` 字段均被正式配置校验拒绝。
 
 ## 轻量门槛
 

@@ -45,8 +45,12 @@ def test_manifest_uses_predefined_splits_without_modifying_data(tmp_path: Path):
     extra = tmp_path / "data/extra"
     _write_yolo_sample(extra, "train", "extra_train")
     _write_yolo_sample(extra, "val", "extra_val")
-    (tmp_path / "data/dut/tracking/Anti-UAV-Tracking-V0").mkdir(parents=True)
-    (tmp_path / "data/dut/tracking/Anti-UAV-Tracking-V0GT").mkdir(parents=True)
+    tracking = tmp_path / "data/dut/tracking/Anti-UAV-Tracking-V0/video01"
+    tracking.mkdir(parents=True)
+    (tracking / "000001.jpg").write_bytes(b"tracking-frame")
+    tracking_gt = tmp_path / "data/dut/tracking/Anti-UAV-Tracking-V0GT"
+    tracking_gt.mkdir(parents=True)
+    (tracking_gt / "video01_gt.txt").write_text("1 2 10 10\n", encoding="utf-8")
     config = tmp_path / "config/datasets/detection.yaml"
     config.parent.mkdir(parents=True)
     config.write_text(
@@ -84,6 +88,10 @@ def test_manifest_uses_predefined_splits_without_modifying_data(tmp_path: Path):
     assert summary["enabled_detection_sources"] == ["dut_detection", "extra"]
     assert summary["training_images"] == 2
     assert summary["validation_images"] == 2
+    assert summary["schema_version"] == 2
+    assert summary["counts"]["dut_tracking:tracking_evaluation:eligible"] == 1
+    assert "tracking_validation_sequences" not in summary
+    assert "showcase_sequences" not in summary
     train_rows = (tmp_path / "outputs/dataset/train_images.txt").read_text(encoding="utf-8")
     val_rows = (tmp_path / "outputs/dataset/val_images.txt").read_text(encoding="utf-8")
     assert "dut_train.jpg" in train_rows and "extra_train.jpg" in train_rows

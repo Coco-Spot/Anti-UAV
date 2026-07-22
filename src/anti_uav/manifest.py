@@ -14,8 +14,6 @@ from .runtime import sha256_file, write_json
 
 
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp"}
-TRACKING_VALIDATION = {"video04", "video11", "video14", "video17"}
-SHOWCASE_SEQUENCES = {"video01", "video07", "video13", "video18"}
 
 
 @dataclass(slots=True)
@@ -242,7 +240,6 @@ def build_manifest(
         eligible = digest not in detection_train_hashes
         if not eligible:
             duplicate_tracking_frames += 1
-        split = "tracking_val" if sequence in TRACKING_VALIDATION else "tracking_test"
         records.append(
             ManifestRecord(
                 sample_id=f"dut_tracking:{sequence}:{index:06d}",
@@ -251,7 +248,7 @@ def build_manifest(
                 frame_index=index,
                 image_path=image.relative_to(root).as_posix(),
                 label_path=gt_path.relative_to(root).as_posix(),
-                split=split,
+                split="tracking_evaluation",
                 sha256=digest,
                 eligible=eligible,
                 excluded_reason=None if eligible else "duplicate_of_detection_train",
@@ -289,7 +286,7 @@ def build_manifest(
         key = f"{record.source}:{record.split}:{'eligible' if record.eligible else 'excluded'}"
         counts[key] = counts.get(key, 0) + 1
     summary = {
-        "schema_version": 1,
+        "schema_version": 2,
         "dataset_config": config_path.relative_to(root).as_posix(),
         "enabled_detection_sources": enabled_sources,
         "records": len(records),
@@ -297,8 +294,6 @@ def build_manifest(
         "validation_images": len(val_images),
         "duplicate_tracking_frames_excluded": duplicate_tracking_frames,
         "counts": counts,
-        "showcase_sequences": sorted(SHOWCASE_SEQUENCES),
-        "tracking_validation_sequences": sorted(TRACKING_VALIDATION),
         "manifest": manifest_path.resolve().relative_to(root).as_posix(),
         "data_yaml": data_yaml.resolve().relative_to(root).as_posix(),
     }

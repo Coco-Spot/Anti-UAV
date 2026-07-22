@@ -31,7 +31,13 @@ class UltralyticsDetector:
 
     def predict(self, frame: Any) -> list[Detection]:
         result = self.model.predict(
-            frame, imgsz=self.imgsz, conf=self.conf, device=self.device, half=self.half, verbose=False, max_det=20
+            frame,
+            imgsz=self.imgsz,
+            conf=self.conf,
+            device=self.device,
+            quantize=16 if self.half else None,
+            verbose=False,
+            max_det=20,
         )[0]
         values = []
         for box in result.boxes:

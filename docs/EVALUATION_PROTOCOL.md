@@ -2,9 +2,9 @@
 
 ## 配置与公平性
 
-正式参数只维护在 `config/experiments/detection.yaml` 和 `config/experiments/tracking.yaml`。检测候选共用数据划分、输入尺寸和评价口径；追踪组合共用检测器和序列条件。当前追踪协议在 DUT Tracking 全部 20 个序列上统一汇总，展示序列只用于可视化，不改变指标范围。
+正式参数只维护在 `config/experiments/detection.yaml` 和 `config/experiments/tracking.yaml`。检测候选共用数据划分、输入尺寸和评价口径；追踪组合共用检测器和序列条件。追踪器使用 OpenCV 4.13.0 或 Ultralytics 8.4.86 的官方默认实现与默认参数，在 DUT Tracking 全部 20 个序列上统一测试。
 
-追踪参数在正式评估前冻结。当前没有独立的外部追踪验证集，因此 benchmark 定位为 DUT Tracking 全部 20 个序列上的描述性评估，不能称为独立留出测试。
+禁止在这 20 个序列上执行网格搜索、阈值选择或算法内参数调整。运行时逐字段核验安装包官方默认配置；不一致即失败。当前协议称为“官方默认参数全 20 序列测试”，结论只代表指定实现版本、检测权重和 DUT Tracking，不外推为跨数据集结论。
 
 正式运行必须保存完整配置、数据清单与权重 SHA-256、Git 提交、环境、硬件、随机种子、原始指标、运行时间和状态。不同实验不得互相覆盖，`latest` 只能在完整验证后更新。
 
@@ -38,16 +38,31 @@
 
 ## 追踪比较
 
-每个“检测器 + 追踪器”组合至少展示：Success AUC、mean IoU、Coverage@IoU 0.5、bad rate@IoU 0.2、FPS、有效/失败序列数和状态。同时保存逐序列指标及每帧预测框、置信度和耗时。
+每个“检测器 + 方法”组合至少展示：Success AUC、mean IoU、Coverage@IoU 0.5、bad rate@IoU 0.2、FPS、有效/失败序列数和状态。同时保存逐序列指标及每帧预测框、置信度和耗时。正式方法包括五种追踪器和 `yolo_per_frame` 无追踪基线；后者对每帧独立运行同一 YOLO，并只取当帧最高置信框，不读取上一帧框、轨迹 ID 或其他时序状态。四个 MOT 追踪器产生多个官方轨迹时，单目标适配器同样只取当前帧最高置信轨迹，不使用项目自定义的连续性分数、轨迹锁定、平滑或重捕获逻辑。
 
-当前追踪协议不强制 MOTA、IDF1、HOTA。每个追踪器必须覆盖 `video01` 至 `video20`，并使用相同 baseline 输出逻辑；有效/失败序列数必须显式记录。最佳方案严格按以下优先级选择：
+六种方法必须使用相同权重、20 个序列、输入尺寸、`detection_confidence=0.10`、eligible 帧和指标实现。MOT追踪器直接读取各自官方YAML；KCF使用OpenCV默认参数，由YOLO完成首次无GT初始化，之后不重检测、不重捕获。benchmark 指标运行不得同时编码视频，以免视频 I/O 污染 FPS；需要可视化时另行运行，并把可再生原始视频写入 `outputs/intermediate/`、H.264/yuv420p 成品写入 `outputs/videos/`。
+
+当前追踪协议不强制 MOTA、IDF1、HOTA。逐帧 YOLO 基线和每个追踪器必须覆盖 `video01` 至 `video20`，并使用相同检测输入和指标口径；有效/失败序列数必须显式记录。基准指标表仍按以下顺序排列，便于复现实验排名：
 
 1. Success AUC 更高；
 2. 相同时 FPS 更高；
 3. 再相同时 bad rate 更低。
 
-改变规则前必须取得用户确认并重新生成可比结果。
+工程部署推荐单独计算，不用加权综合分数覆盖原始指标。候选必须具备时序关联、完整覆盖20序列，并且最慢序列 FPS 不低于 `detection.yaml` 中的 `pipeline_fps=25`。通过门槛后依次比较：
+
+1. bad rate 更低；
+2. Success AUC 更高；
+3. 总 ID 切换更少；
+4. 最差序列 AUC 更高；
+5. 平均 FPS 更高；
+6. P95 延迟更低。
+
+同时报告 GMC、ReID 和复杂度等级。逐帧 YOLO 不作为正式追踪主方案，但可以在产品不要求轨迹 ID 时作为速度优先备选。
 
 ## 展示视频
 
-视频只使用最终冻结的 OC-SORT 方案。当前版本为 `baseline`；重大优化在完成全部 20 个序列评估后依次命名为 `v1`、`v2`。展示序列应覆盖成功、遮挡、快速运动和小目标场景，不能只挑简单片段。五追踪器 benchmark 只产出全部 20 个序列的定量结果与结论，不保存展示视频；OC-SORT 视频写入 `outputs/videos/ocsort/<version>/`，临时视频写入 `outputs/intermediate/showcase/ocsort/<version>/`。编码采用 H.264/yuv420p，并标注序列、目标框、状态和必要置信信息。每段视频必须关联权重、配置、序列和指标，视频不能替代定量评价。成功运行转码并验证后必须删除可再生中间产物；失败时将日志、完整配置和必要现场保留至 `outputs/failures/`。smoke test 必须使用名称包含 `smoke` 的独立临时目录；验证通过后立即删除，失败时才保留现场排错。
+视频使用工程部署主方案。对其逐序列结果按 Success AUC 降序、mean IoU降序、bad rate升序、序列名升序排列，固定选择第1、7、14、20名，对应最好、中上、中下和最差场景。六方案 benchmark 只产出全部 20 个序列的定量结果与结论，不保存展示视频；成品写入 `outputs/videos/<best_tracker>/official-defaults-v1/`，临时视频写入 `outputs/intermediate/showcase/<best_tracker>/official-defaults-v1/`。选择视频不得改变追踪参数或定量排名。编码采用 H.264/yuv420p，并标注序列、目标框、状态和必要置信信息。每段视频必须关联权重、配置、序列和指标，视频不能替代定量评价。
+
+逐帧 YOLO 优化版本采用另一组固定对比视频：只对原始 `yolo_per_frame` baseline 的完整20序列结果按相同规则排序，并选择第1、7、14、20名。baseline、v1及后续版本必须输出完全相同的四个序列，不能按优化版本自己的结果重新挑选。原始 baseline 成品位于 `outputs/videos/yolo_per_frame/baseline/`，后续版本位于 `outputs/videos/yolo_per_frame/<version>/`。
+
+每个成品视频版本目录只保存四段 MP4 和一个 `README.md`；README 只呈现完整20序列整体指标、四段视频对应关系和结果目录位置。机器可读指标、逐帧预测和运行追溯数据统一保存在 `outputs/results/`，不得在视频目录放置副本。

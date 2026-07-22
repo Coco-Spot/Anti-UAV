@@ -1,4 +1,13 @@
-detectors: top_2_validation_pareto
+detector:
+  name: yolo26s-seed42
+  weights: outputs/models/candidates/yolo26s-seed42.pt
+  weights_sha256: f6e4aa7c341312f08121fec77809e697c6a77b1f6bb81f18735289bfa990d1f9
+  selection: best_detection_accuracy
+baselines:
+  yolo_per_frame:
+    temporal_association: false
+    selection: highest_confidence
+    parameter_provenance: fixed_common_detection_protocol
 trackers:
   - kcf
   - bytetrack
@@ -6,42 +15,141 @@ trackers:
   - ocsort
   - tracktrack
 protocol:
-  version: benchmark
+  version: official-defaults-v1
   evaluation_scope: full_tracking_dataset
-  result_status: descriptive_full_dataset
-  parameter_provenance: legacy_validation_search
-  parameter_provenance_sequences: [video04, video11, video14, video17]
+  result_status: official_defaults_full_test
+  parameter_provenance: official_implementation_defaults
+  tuning_on_evaluation_sequences: false
 evaluation_sequences: [video01, video02, video03, video04, video05, video06, video07, video08, video09, video10, video11, video12, video13, video14, video15, video16, video17, video18, video19, video20]
-showcase_sequences: [video01, video07, video13, video18]
 runtime:
   imgsz: 640
   device: 0
   max_frames: 0
-  mot_output_mode: baseline
-# These parameters are retained from the historical validation search. They are
-# fixed before the full-20 descriptive evaluation and their provenance is
-# recorded above; benchmark is not claimed as an independent holdout test.
-frozen_parameters:
+  # Ultralytics model.track() uses 0.10 by default so low-score association
+  # candidates remain available. The same threshold is used by every method.
+  detection_confidence: 0.10
+  # The official MOT tracker may return multiple tracks. The SOT adapter uses
+  # only the current frame's highest-confidence official track, without custom
+  # temporal scoring, target locking, smoothing, or detector-based reacquisition.
+  mot_output_mode: highest_confidence_official_track
+implementation_defaults:
   kcf:
-    reacquire_interval: 15
-    lost_min_conf: 0.35
-    max_center_shift_ratio: 0.16
+    library: opencv
+    version: 4.13.0
+    initialization: first_yolo_detection
+    reacquisition: false
+    parameters:
+      detect_thresh: 0.5
+      sigma: 0.2
+      lambda: 0.0001
+      interp_factor: 0.075
+      output_sigma_factor: 0.0625
+      resize: true
+      max_patch_size: 6400
+      split_coeff: true
+      wrap_kernel: false
+      desc_npca: 1
+      desc_pca: 2
+      compress_feature: true
+      compressed_size: 2
+      pca_learning_rate: 0.15
   bytetrack:
-    high_thresh: 0.15
-    new_thresh: 0.25
-    buffer: 60
+    library: ultralytics
+    version: 8.4.86
+    config: bytetrack.yaml
+    parameters:
+      tracker_type: bytetrack
+      track_high_thresh: 0.25
+      track_low_thresh: 0.1
+      new_track_thresh: 0.25
+      track_buffer: 30
+      match_thresh: 0.8
+      fuse_score: true
   botsort:
-    high_thresh: 0.25
-    new_thresh: 0.25
-    buffer: 30
+    library: ultralytics
+    version: 8.4.86
+    config: botsort.yaml
+    parameters:
+      tracker_type: botsort
+      track_high_thresh: 0.25
+      track_low_thresh: 0.1
+      new_track_thresh: 0.25
+      track_buffer: 30
+      match_thresh: 0.8
+      fuse_score: true
+      gmc_method: sparseOptFlow
+      proximity_thresh: 0.5
+      appearance_thresh: 0.8
+      with_reid: false
+      model: auto
   ocsort:
-    high_thresh: 0.35
-    new_thresh: 0.45
-    buffer: 30
+    library: ultralytics
+    version: 8.4.86
+    config: ocsort.yaml
+    parameters:
+      tracker_type: ocsort
+      track_high_thresh: 0.25
+      track_low_thresh: 0.1
+      new_track_thresh: 0.25
+      track_buffer: 30
+      match_thresh: 0.8
+      fuse_score: true
+      delta_t: 3
+      inertia: 0.2
+      use_byte: false
   tracktrack:
-    high_thresh: 0.15
-    new_thresh: 0.25
-    buffer: 30
+    library: ultralytics
+    version: 8.4.86
+    config: tracktrack.yaml
+    parameters:
+      tracker_type: tracktrack
+      track_high_thresh: 0.6
+      track_low_thresh: 0.25
+      new_track_thresh: 0.7
+      track_buffer: 30
+      match_thresh: 0.7
+      lost_match_thr: 0.0
+      iou_weight: 0.5
+      reid_weight: 0.5
+      conf_weight: 0.1
+      angle_weight: 0.05
+      penalty_p: 0.2
+      penalty_q: 0.4
+      reduce_step: 0.05
+      tai_thr: 0.55
+      min_track_len: 3
+      gmc_method: sparseOptFlow
+      with_reid: false
+      model: auto
 selection_rule:
   priority: [success_auc, fps, bad_rate_iou20]
   directions: [max, max, min]
+showcase_selection:
+  source: best_tracker_full_test
+  metric: success_auc
+  tie_breakers: [mean_iou, bad_rate_iou20, sequence]
+  ranks: [1, 7, 14, 20]
+  labels: [best, middle_high, middle_low, worst]
+yolo_version_showcase_selection:
+  source: yolo_per_frame_baseline_full_test
+  metric: success_auc
+  tie_breakers: [mean_iou, bad_rate_iou20, sequence]
+  ranks: [1, 7, 14, 20]
+  labels: [best, middle_high, middle_low, worst]
+deployment:
+  yolo_guarded:
+    version: v1
+    base: yolo_per_frame
+    parameters:
+      acquisition_confidence: 0.60
+      tracking_confidence: 0.20
+      reacquisition_confidence: 0.65
+      confirmation_frames: 3
+      edge_margin_ratio: 0.01
+      edge_acquisition_confidence: 0.80
+      edge_confirmation_frames: 5
+      max_center_shift_ratio: 0.08
+      min_area_ratio: 0.35
+      max_area_ratio: 2.80
+      max_aspect_ratio_change: 2.0
+      max_lost_frames: 3

@@ -1,9 +1,16 @@
 # Local datasets and generated experiment state
-/data/
+# NOTE: no trailing slash so this also ignores a `data` symlink
+# (dataset moved to ../UAV_data and symlinked back to reduce workspace file count)
+/data
 /runs/
 /outputs/
 /legacy/experiments/*/benchmarks/
 /legacy/experiments/*/outputs/
+/legacy/dataset/
+/legacy/results/benchmark/
+/legacy/results/ocsort/
+/legacy/tracker_configs/
+/legacy/videos/
 
 # Python caches and local environments
 __pycache__/

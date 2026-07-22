@@ -1,6 +1,7 @@
 """Configuration loading and validation."""
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Any
 
@@ -9,6 +10,7 @@ import yaml
 
 DETECTION_MODELS = {"yolo11n", "yolo26n", "yolo26s"}
 TRACKERS = {"kcf", "bytetrack", "botsort", "ocsort", "tracktrack"}
+TRACKING_BASELINES = {"yolo_per_frame"}
 
 
 def load_config(path: Path) -> dict[str, Any]:
@@ -97,128 +99,203 @@ def validate_detection_config(config: dict[str, Any]) -> dict[str, Any]:
     return config
 
 
-def _validate_grid(
-    config: dict[str, Any],
-    key: str,
-    fields: dict[str, tuple[float, float]],
-    *,
-    integer_fields: set[str] | None = None,
-) -> None:
-    grid = _require_mapping(config, key)
-    for field, bounds in fields.items():
-        values = grid.get(field)
-        if not isinstance(values, list) or not values:
-            raise ValueError(f"{key}.{field} must be a non-empty list")
-        for value in values:
-            if integer_fields and field in integer_fields:
-                _require_positive_int({field: value}, field)
-            else:
-                require_range({field: value}, field, *bounds)
-
-
 def validate_tracking_config(config: dict[str, Any]) -> dict[str, Any]:
-    if config.get("detectors") != "top_2_validation_pareto":
-        raise ValueError("detectors must be 'top_2_validation_pareto'")
+    detector = _require_mapping(config, "detector")
+    expected_detector = {
+        "name": "yolo26s-seed42",
+        "weights": "outputs/models/candidates/yolo26s-seed42.pt",
+        "weights_sha256": "f6e4aa7c341312f08121fec77809e697c6a77b1f6bb81f18735289bfa990d1f9",
+        "selection": "best_detection_accuracy",
+    }
+    if detector != expected_detector:
+        raise ValueError(f"detector must exactly match {expected_detector}")
     trackers = _require_string_list(config, "trackers")
     unsupported = sorted(set(trackers) - TRACKERS)
     if unsupported:
         raise ValueError(f"trackers contains unsupported algorithms: {unsupported}")
-    showcase = _require_string_list(config, "showcase_sequences")
-    if "evaluation_sequences" in config:
-        evaluation = _require_string_list(config, "evaluation_sequences")
-        if "validation_sequences" in config or "test_sequences" in config:
-            raise ValueError("full-dataset protocol must not define validation_sequences or test_sequences")
-        if not set(showcase) <= set(evaluation):
-            raise ValueError("showcase_sequences must be a subset of evaluation_sequences")
-        protocol = _require_mapping(config, "protocol")
-        if not isinstance(protocol.get("version"), str) or not protocol["version"]:
-            raise ValueError("protocol.version must be a non-empty string")
-        if protocol.get("evaluation_scope") != "full_tracking_dataset":
-            raise ValueError("protocol.evaluation_scope must be 'full_tracking_dataset'")
-        if protocol.get("result_status") != "descriptive_full_dataset":
-            raise ValueError("protocol.result_status must be 'descriptive_full_dataset'")
-        if protocol.get("parameter_provenance") != "legacy_validation_search":
-            raise ValueError("protocol.parameter_provenance must be 'legacy_validation_search'")
-        provenance_sequences = _require_string_list(protocol, "parameter_provenance_sequences")
-        if not set(provenance_sequences) <= set(evaluation):
-            raise ValueError("protocol.parameter_provenance_sequences must be a subset of evaluation_sequences")
-    else:
-        # Backward-compatible validation for historical 4-validation/16-test configs.
-        validation = _require_string_list(config, "validation_sequences")
-        test = _require_string_list(config, "test_sequences")
-        overlap = sorted(set(validation) & set(test))
-        if overlap:
-            raise ValueError(f"validation_sequences and test_sequences overlap: {overlap}")
-        if not set(showcase) <= set(test):
-            raise ValueError("showcase_sequences must be a subset of test_sequences")
+    if len(trackers) != len(TRACKERS) or set(trackers) != TRACKERS:
+        raise ValueError(f"trackers must contain every official comparison tracker: {sorted(TRACKERS)}")
+    baselines = config.get("baselines", {})
+    if not isinstance(baselines, dict):
+        raise ValueError("baselines must be a mapping")
+    unsupported_baselines = sorted(set(baselines) - TRACKING_BASELINES)
+    if unsupported_baselines:
+        raise ValueError(f"baselines contains unsupported methods: {unsupported_baselines}")
+    if set(baselines) != TRACKING_BASELINES:
+        raise ValueError("baselines must contain yolo_per_frame")
+    for name, baseline in baselines.items():
+        if not isinstance(baseline, dict):
+            raise ValueError(f"baselines.{name} must be a mapping")
+        expected = {"temporal_association", "selection", "parameter_provenance"}
+        if set(baseline) != expected:
+            raise ValueError(f"baselines.{name} fields must be {sorted(expected)}")
+        if baseline["temporal_association"] is not False:
+            raise ValueError(f"baselines.{name}.temporal_association must be false")
+        if baseline["selection"] != "highest_confidence":
+            raise ValueError(f"baselines.{name}.selection must be 'highest_confidence'")
+        if baseline["parameter_provenance"] != "fixed_common_detection_protocol":
+            raise ValueError(
+                f"baselines.{name}.parameter_provenance must be 'fixed_common_detection_protocol'"
+            )
+    legacy_fields = {
+        "validation_sequences",
+        "test_sequences",
+        "showcase_sequences",
+        "mot_grid",
+        "kcf_grid",
+        "frozen_parameters",
+    }
+    if legacy_fields.intersection(config):
+        raise ValueError(
+            "official-default protocol must not define validation/test/showcase sequences, search grids, or frozen_parameters"
+        )
+    evaluation = _require_string_list(config, "evaluation_sequences")
+    expected_evaluation = [f"video{index:02d}" for index in range(1, 21)]
+    if evaluation != expected_evaluation:
+        raise ValueError("evaluation_sequences must be exactly video01 through video20")
+    protocol = _require_mapping(config, "protocol")
+    expected_protocol = {
+        "version": "official-defaults-v1",
+        "evaluation_scope": "full_tracking_dataset",
+        "result_status": "official_defaults_full_test",
+        "parameter_provenance": "official_implementation_defaults",
+        "tuning_on_evaluation_sequences": False,
+    }
+    if protocol != expected_protocol:
+        raise ValueError(f"protocol must exactly match {expected_protocol}")
     runtime = _require_mapping(config, "runtime")
-    if _require_positive_int(runtime, "imgsz") < 128:
-        raise ValueError("runtime.imgsz must be >= 128")
-    _require_positive_int(runtime, "max_frames", allow_zero=True)
+    if _require_positive_int(runtime, "imgsz") != 640:
+        raise ValueError("runtime.imgsz must be 640 for the fixed common inference protocol")
+    if _require_positive_int(runtime, "max_frames", allow_zero=True) != 0:
+        raise ValueError("runtime.max_frames must be 0 for the full 20-sequence official evaluation")
+    require_range(runtime, "detection_confidence", 0, 1)
+    if not math.isclose(float(runtime["detection_confidence"]), 0.10):
+        raise ValueError("runtime.detection_confidence must be the official model.track default 0.10")
     if not isinstance(runtime.get("device"), (str, int)):
         raise ValueError("runtime.device must be a string or integer")
-    if runtime.get("mot_output_mode", "baseline") not in {"baseline", "single_target"}:
-        raise ValueError("runtime.mot_output_mode must be 'baseline' or 'single_target'")
-    if runtime.get("mot_output_mode", "baseline") == "single_target" and "single_target" not in config:
-        raise ValueError("single_target config is required when runtime.mot_output_mode is 'single_target'")
-    if "evaluation_sequences" not in config:
-        _validate_grid(
-            config,
-            "mot_grid",
-            {"track_high_thresh": (0, 1), "new_track_thresh": (0, 1), "track_buffer": (1, float("inf"))},
-            integer_fields={"track_buffer"},
-        )
-        _validate_grid(
-            config,
-            "kcf_grid",
-            {"reacquire_interval": (1, float("inf")), "lost_min_conf": (0, 1), "max_center_shift_ratio": (0, 1)},
-            integer_fields={"reacquire_interval"},
-        )
-    frozen = _require_mapping(config, "frozen_parameters")
-    unknown_frozen = sorted(set(frozen) - set(trackers))
-    if unknown_frozen:
-        raise ValueError(f"frozen_parameters contains algorithms not listed in trackers: {unknown_frozen}")
-    for algorithm, parameters in frozen.items():
-        if not isinstance(parameters, dict):
-            raise ValueError(f"frozen_parameters.{algorithm} must be a mapping")
+    if runtime.get("mot_output_mode") != "highest_confidence_official_track":
+        raise ValueError("runtime.mot_output_mode must be 'highest_confidence_official_track'")
+
+    defaults = _require_mapping(config, "implementation_defaults")
+    if set(defaults) != set(trackers):
+        raise ValueError("implementation_defaults must contain exactly the enabled trackers")
+    for algorithm in trackers:
+        entry = _require_mapping(defaults, algorithm)
+        parameters = _require_mapping(entry, "parameters")
+        if not parameters:
+            raise ValueError(f"implementation_defaults.{algorithm}.parameters must not be empty")
         if algorithm == "kcf":
-            required = {"reacquire_interval", "lost_min_conf", "max_center_shift_ratio"}
-            bounds = {"lost_min_conf": (0, 1), "max_center_shift_ratio": (0, 1)}
-            _require_positive_int(parameters, "reacquire_interval")
+            required = {"library", "version", "initialization", "reacquisition", "parameters"}
+            if set(entry) != required:
+                raise ValueError(f"implementation_defaults.kcf fields must be {sorted(required)}")
+            if entry["library"] != "opencv" or entry["initialization"] != "first_yolo_detection":
+                raise ValueError("KCF must use OpenCV defaults with first_yolo_detection initialization")
+            if entry["reacquisition"] is not False:
+                raise ValueError("official KCF protocol must disable reacquisition")
         else:
-            required = {"high_thresh", "new_thresh", "buffer"}
-            bounds = {"high_thresh": (0, 1), "new_thresh": (0, 1)}
-            _require_positive_int(parameters, "buffer")
-        if set(parameters) != required:
-            raise ValueError(f"frozen_parameters.{algorithm} fields must be {sorted(required)}")
-        for field, limits in bounds.items():
-            require_range(parameters, field, *limits)
-    if "single_target" in config:
-        single_target = _require_mapping(config, "single_target")
-        expected_single_target = {
-            "min_confidence",
-            "reacquire_confidence",
+            required = {"library", "version", "config", "parameters"}
+            if set(entry) != required:
+                raise ValueError(f"implementation_defaults.{algorithm} fields must be {sorted(required)}")
+            if entry["library"] != "ultralytics" or entry["config"] != f"{algorithm}.yaml":
+                raise ValueError(f"{algorithm} must use its Ultralytics official YAML")
+            if parameters.get("tracker_type") != algorithm:
+                raise ValueError(f"implementation_defaults.{algorithm}.parameters.tracker_type must be {algorithm!r}")
+
+    showcase = _require_mapping(config, "showcase_selection")
+    expected_showcase_fields = {"source", "metric", "tie_breakers", "ranks", "labels"}
+    if set(showcase) != expected_showcase_fields:
+        raise ValueError(f"showcase_selection fields must be {sorted(expected_showcase_fields)}")
+    if showcase["source"] != "best_tracker_full_test" or showcase["metric"] != "success_auc":
+        raise ValueError("showcase_selection must use the best tracker full-test Success AUC ranking")
+    if showcase["tie_breakers"] != ["mean_iou", "bad_rate_iou20", "sequence"]:
+        raise ValueError("showcase_selection.tie_breakers must be [mean_iou, bad_rate_iou20, sequence]")
+    if showcase["ranks"] != [1, 7, 14, 20] or showcase["labels"] != ["best", "middle_high", "middle_low", "worst"]:
+        raise ValueError("showcase_selection must select ranks [1, 7, 14, 20] with the fixed labels")
+    if len(evaluation) < max(showcase["ranks"]):
+        raise ValueError("evaluation_sequences does not contain enough sequences for showcase ranks")
+    yolo_showcase = _require_mapping(config, "yolo_version_showcase_selection")
+    if set(yolo_showcase) != expected_showcase_fields:
+        raise ValueError(
+            f"yolo_version_showcase_selection fields must be {sorted(expected_showcase_fields)}"
+        )
+    if (
+        yolo_showcase["source"] != "yolo_per_frame_baseline_full_test"
+        or yolo_showcase["metric"] != "success_auc"
+    ):
+        raise ValueError(
+            "yolo_version_showcase_selection must use the yolo_per_frame baseline "
+            "full-test Success AUC ranking"
+        )
+    if yolo_showcase["tie_breakers"] != ["mean_iou", "bad_rate_iou20", "sequence"]:
+        raise ValueError(
+            "yolo_version_showcase_selection.tie_breakers must be "
+            "[mean_iou, bad_rate_iou20, sequence]"
+        )
+    if yolo_showcase["ranks"] != [1, 7, 14, 20] or yolo_showcase["labels"] != [
+        "best",
+        "middle_high",
+        "middle_low",
+        "worst",
+    ]:
+        raise ValueError(
+            "yolo_version_showcase_selection must select ranks [1, 7, 14, 20] "
+            "with the fixed labels"
+        )
+    deployment = config.get("deployment")
+    if deployment is not None:
+        if not isinstance(deployment, dict) or set(deployment) != {"yolo_guarded"}:
+            raise ValueError("deployment must contain only yolo_guarded")
+        guarded = _require_mapping(deployment, "yolo_guarded")
+        if set(guarded) != {"version", "base", "parameters"}:
+            raise ValueError("deployment.yolo_guarded fields must be version, base, and parameters")
+        version = guarded["version"]
+        if (
+            not isinstance(version, str)
+            or not version.startswith("v")
+            or not version[1:].isdigit()
+            or int(version[1:]) < 1
+            or guarded["base"] != "yolo_per_frame"
+        ):
+            raise ValueError(
+                "deployment.yolo_guarded must use a positive vN version based on yolo_per_frame"
+            )
+        guarded_parameters = _require_mapping(guarded, "parameters")
+        expected_guarded_parameters = {
+            "acquisition_confidence",
+            "tracking_confidence",
+            "reacquisition_confidence",
+            "confirmation_frames",
+            "edge_margin_ratio",
+            "edge_acquisition_confidence",
+            "edge_confirmation_frames",
             "max_center_shift_ratio",
-            "max_shift_expansion",
             "min_area_ratio",
             "max_area_ratio",
             "max_aspect_ratio_change",
-            "reacquire_confirm_frames",
             "max_lost_frames",
-            "smoothing_alpha",
         }
-        if set(single_target) != expected_single_target:
-            raise ValueError(f"single_target fields must be {sorted(expected_single_target)}")
-        for key in ("min_confidence", "reacquire_confidence", "max_center_shift_ratio", "smoothing_alpha"):
-            require_range(single_target, key, 0, 1)
-        require_range(single_target, "min_area_ratio", 0, 1)
-        require_range(single_target, "max_area_ratio", 1, float("inf"))
-        require_range(single_target, "max_aspect_ratio_change", 1, float("inf"))
-        require_range(single_target, "max_shift_expansion", 1, float("inf"))
-        _require_positive_int(single_target, "reacquire_confirm_frames")
-        _require_positive_int(single_target, "max_lost_frames")
-        if single_target["reacquire_confidence"] < single_target["min_confidence"]:
-            raise ValueError("single_target.reacquire_confidence must be >= min_confidence")
+        if set(guarded_parameters) != expected_guarded_parameters:
+            raise ValueError(
+                "deployment.yolo_guarded.parameters must contain the complete guarded parameter set"
+            )
+        for key in (
+            "acquisition_confidence",
+            "tracking_confidence",
+            "reacquisition_confidence",
+            "edge_margin_ratio",
+            "edge_acquisition_confidence",
+            "max_center_shift_ratio",
+            "min_area_ratio",
+        ):
+            require_range(guarded_parameters, key, 0, 1)
+        for key in ("max_area_ratio", "max_aspect_ratio_change"):
+            require_range(guarded_parameters, key, 1, float("inf"))
+        for key in ("confirmation_frames", "edge_confirmation_frames", "max_lost_frames"):
+            _require_positive_int(guarded_parameters, key)
+        if guarded_parameters["tracking_confidence"] > guarded_parameters["acquisition_confidence"]:
+            raise ValueError("tracking_confidence must not exceed acquisition_confidence")
+        if guarded_parameters["acquisition_confidence"] > guarded_parameters["reacquisition_confidence"]:
+            raise ValueError("reacquisition_confidence must be at least acquisition_confidence")
     rule = _require_mapping(config, "selection_rule")
     expected = ["success_auc", "fps", "bad_rate_iou20"]
     if rule.get("priority") != expected:
